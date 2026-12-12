@@ -43,8 +43,8 @@
 #   --kernel-arg ARG        one more make-avf-boot.py --kernel-arg; may repeat
 #   --guest-extras          everything the project tested together on the tablet, so that a new disk matches it: the guest
 #                           programs from their build folders under $WS/out (network avf/net/guest, battery avf/power,
-#                           clipboard avf/clip, sound avf/audio, camera avf/camera; each build-guest.sh must have run), staged
-#                           and trusted, and the settings stage-avf-disk.py would otherwise need by hand: apsd and audiomxd on
+#                           clipboard avf/clip, sound avf/audio, camera avf/camera, each build-guest.sh; the tablet's GPU,
+#                           AVFRemoteMetal.bundle and avf-metal-probe of avf/gpu/remote/metal/build-metal.sh), staged and trusted, and the settings stage-avf-disk.py would otherwise need by hand: apsd and audiomxd on
 #                           (Music, TV and web sound need them) and WebKit's drawing on the CPU (the guest's WebKit has no Metal
 #                           device; with it, pictures with transparency drew wrong, and Safari drew half as fast)
 #   --boot-profile CPUS:MIB:FDT  one more boot disk, boot-cCPUS-mMIB.img, made like the main one but from the device tree of a
@@ -112,6 +112,7 @@ if [ -n "$guest_extras" ]; then
     "python3 $AVF/clip/stage-guest.py $WS/out/avf-clip/guest|$WS/out/avf-clip/guest|avf/clip/build-guest.sh"
     "python3 $AVF/audio/stage-guest.py $WS/out/avf-audio/guest|$WS/out/avf-audio/guest|avf/audio/build-guest.sh"
     "python3 $AVF/camera/stage-guest.py $WS/out/avf-camera/guest|$WS/out/avf-camera/guest|avf/camera/build-guest.sh"
+    "python3 $AVF/gpu/remote/stage-guest.py $WS/out/avf-gpu/metal/AVFRemoteMetal.bundle $WS/out/avf-gpu/metal/avf-metal-probe|$WS/out/avf-gpu/metal|avf/gpu/remote/metal/build-metal.sh"
   )
   for extra in "${extras[@]}"; do
     IFS='|' read -r command folder builder <<<"$extra"

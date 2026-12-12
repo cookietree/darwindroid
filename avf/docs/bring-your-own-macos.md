@@ -113,9 +113,12 @@ appended, and a binaries folder given with `--trust` goes into the boot disk's t
   --stage "python3 avf/audio/stage-guest.py OUT/guest" --trust OUT/guest
 ```
 
-`--guest-extras` alone puts in the configuration that was tested together on the tablet. Run each `build-guest.sh` first.
+`--guest-extras` alone puts in the configuration that was tested together on the tablet. Run each `build-guest.sh` and
+`avf/gpu/remote/metal/build-metal.sh` first.
 - Guest programs: network (`avf/net/guest`), battery (`avf/power`), clipboard (`avf/clip`), sound (`avf/audio`), camera (`avf/camera`).
   Each is staged from `$WS/out/avf-*/guest` and put into the trust cache.
+- The tablet's GPU: `AVFRemoteMetal.bundle` and `avf-metal-probe` from `$WS/out/avf-gpu/metal`. Without them the desktop is drawn
+  by the CPU (`AVFSoftMetal`, the bundle given with `--gpu-bundle`) and apps get no Metal device.
 - Settings: turns on apsd and audiomxd (needed for Music, TV and web sound). Makes WebKit draw on the CPU. WebKit in the guest has
   no Metal device, so with accelerated drawing on, transparent images came out wrong and Safari drew at half speed.
 

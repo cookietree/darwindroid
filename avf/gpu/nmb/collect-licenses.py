@@ -174,7 +174,8 @@ NDK:        {args.ndk_revision}
 NMB_RUNTIME_ID: {args.runtime_id}
 
 The patches, the lock file and the build script are in the avf/gpu/nmb directory of the DarwinDroid source, together with this APK's
-other sources.
+other sources. A released APK has beside it, on the same release page, libnmb-source-{args.runtime_id[:12]}.tar.gz: the two trees
+above with the patches applied, the lock file and avf/gpu/nmb (avf/gpu/nmb/source-archive.sh makes it).
 
 Rebuilding libnmb.so (Linux x86-64 with Android NDK r28c, rustup and LLVM's llvm-as 21):
 

@@ -204,7 +204,7 @@ defined=$("$BIN/llvm-nm" -D --defined-only "$OUT/arm64-v8a/libnmb.so")
 grep -q ' T nmb_selftest$' <<<"$defined" || die "libnmb.so does not export nmb_selftest"
 exported=$(grep -c ' T nmb_' <<<"$defined" || true)
 {
-  echo "built $(date -u +%Y-%m-%dT%H:%M:%SZ) on $(hostname), PINS=$PINS"
+  echo "built $(date -u +%Y-%m-%dT%H:%M:%SZ), PINS=$PINS"   # (no host name: this file goes into the source archive)
   echo "metal2vulkan $M2V_PIN ($M2V_URL)"
   echo "AdrenoMetal  $AM_PIN ($AM_URL)"
   echo "lock: $(sha256sum "$C/Cargo.lock" | cut -c1-16)"

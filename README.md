@@ -136,6 +136,9 @@ Follow [`avf/docs/bring-your-own-macos.md`](avf/docs/bring-your-own-macos.md): s
 
 ### 2. Build the app
 
+Or take `darwindroid.apk` from the [releases](../../releases). Each release has the source of the APK's `libnmb.so` beside it
+(`libnmb-source-*.tar.gz`, made by `avf/gpu/nmb/source-archive.sh`).
+
 `avf/app/build.sh` (Android SDK build-tools 37, platform 36, JDK 21). The native libraries come from
 `avf/gpu/nmb/build-android.sh` (libnmb.so, Linux), `avf/gpu/remote/build-app-lib.sh` (libddgpu.so) and
 `avf/net/app/build-app-lib.sh` (libddnet.so). Without them the app builds, but the guest has no GPU and no network.
