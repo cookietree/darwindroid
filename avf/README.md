@@ -597,7 +597,9 @@ Tablet folder (gp39, report docs/reports/tablet-files.md, evidence out/gpu/ws2-g
   - `ddnet-test files` 64 MiB: write 50.5 MB/s, read 72.2 MB/s, contents identical.
   - The normal user (501) also creates and reads files.
 - The Finder Quick Action "Send with tablet (Quick Share)" puts the file in `Download/From Mac` and opens Quick Share on the tablet. There you
-  pick an iPhone or a Mac. Quick Share, AirDrop receiving and the Finder sidebar remain to be checked with the screen on.
+  pick an iPhone or a Mac. 2026-12-12: `tablet-share` from the console opened Quick Share on the tablet for a test file (the
+  guest got `Quick Share opened on the tablet for …`); right after it, adb over Wi-Fi dropped and did not come back within 2 minutes.
+  Delivery to an Apple device, AirDrop receiving and the Finder sidebar remain to be checked.
 
 Audio (`avf/audio`): the guest's HAL plugin DarwinDroidAudio sends to the app over vsock 5200, and the app plays it with AudioTrack. It follows the tablet's
 output route, so if Bluetooth earphones are connected to the tablet, the sound comes out there. gp29: about 82 ms latency, and it reconnects even when coreaudiod

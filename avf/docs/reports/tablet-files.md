@@ -529,6 +529,9 @@ The `tablet-mount` daemon and `tablet-share` were installed in gp38. The kernel 
   - Writes are lower than the expectation in section 7 (tens of MB/s up to 100 MB/s). The next step is to see where the time goes with the app-side statistics (`files: serving …`).
 - User 501 can create and read files (the owner shows as galaxy/staff). `rm -rf` of the test folder also works.
 - Still to do: Finder sidebar, sending with Quick Share, receiving by AirDrop (items 3, 5 and 6 of section 7). These need the screen on and hands-on testing.
+- 2026-12-12: `tablet-share /tmp/…txt` from the console answered `Quick Share opened on the tablet for …`, so the guest → app → Quick Share
+  path works. Right after it, adb over Wi-Fi dropped and did not come back within 2 minutes (cause not known), so the sheet itself was not
+  inspected. Delivery to a device is still untested.
 
 ### 12.2 Where `ddnet-test files` hung and what was fixed
 

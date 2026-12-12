@@ -60,8 +60,17 @@ Works:
   ([metal2vulkan](https://github.com/steelbrain/metal2vulkan)). The desktop, Liquid Glass, Safari, video playback, Maps and many
   other apps draw.
 - Touch, keyboard and a pointer mode; HiDPI mode.
-- Network (NAT through the app), sound output, clipboard in both directions, battery level and charging state in the menu bar,
-  the tablet's shared storage at `/Volumes/Tablet`, Spotlight.
+- Devices connected to the tablet. A Bluetooth or USB mouse, touchpad or keyboard works in macOS through Android's input, and
+  sound follows the tablet's output (speaker, wired or Bluetooth headphones). macOS itself has no Wi-Fi or Bluetooth hardware:
+  its own Wi-Fi, Bluetooth and AirDrop controls do nothing.
+- Network through the tablet's connection (Wi-Fi or mobile data; NAT in the app). macOS sees it as a wired network.
+- Sound output, clipboard in both directions, battery level and charging state in the menu bar, the tablet's shared storage at
+  `/Volumes/Tablet`, Spotlight.
+- Sending files to an iPhone, a Mac or a Galaxy device: in Finder, right-click a file and choose **Quick Actions > Send with
+  tablet (Quick Share)**. The file goes to the tablet's Quick Share, where you pick the receiver; Quick Share on One UI 9 can
+  send to Apple devices (AirDrop). Opening Quick Share from macOS was confirmed on the test tablet; delivery to an Apple device
+  was not tested. Files the tablet receives with Quick Share are visible under `/Volumes/Tablet` (Quick Share saves them under
+  `Download`).
 - Importing a system from a folder on the tablet (for example `Download/`) with Android's folder picker.
 
 Does not work, or not yet:
