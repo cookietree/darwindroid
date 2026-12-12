@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-FileCopyrightText: 2026 DarwinDroid contributors -->
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- The launcher icon's foreground (ic_launcher.xml): a tablet showing a desktop with two windows. Original artwork; written by
+     avf/app/make-icon.py, with the shapes inside the adaptive icon's 66 dp safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+        <path android:pathData="M30,33 H78 A6,6 0 0 1 84,39 V69 A6,6 0 0 1 78,75 H30 A6,6 0 0 1 24,69 V39 A6,6 0 0 1 30,33 Z" android:fillColor="#0B1220" android:fillAlpha="0.55"
+            android:strokeColor="#FFFFFF" android:strokeWidth="3.0" />
+        <path android:pathData="M51.5,47 H73.5 A2.5,2.5 0 0 1 76,49.5 V64.5 A2.5,2.5 0 0 1 73.5,67 H51.5 A2.5,2.5 0 0 1 49,64.5 V49.5 A2.5,2.5 0 0 1 51.5,47 Z" android:fillColor="#BFD7FF" android:fillAlpha="1.0" />
+        <path android:pathData="M51.2,47 H73.8 A2.2,2.2 0 0 1 76,49.2 V49.3 A2.2,2.2 0 0 1 73.8,51.5 H51.2 A2.2,2.2 0 0 1 49,49.3 V49.2 A2.2,2.2 0 0 1 51.2,47 Z" android:fillColor="#5B8DEF" android:fillAlpha="1.0" />
+        <path android:pathData="M34.5,40 H59.5 A2.5,2.5 0 0 1 62,42.5 V59.5 A2.5,2.5 0 0 1 59.5,62 H34.5 A2.5,2.5 0 0 1 32,59.5 V42.5 A2.5,2.5 0 0 1 34.5,40 Z" android:fillColor="#FFFFFF" android:fillAlpha="1.0" />
+        <path android:pathData="M34.2,40 H59.8 A2.2,2.2 0 0 1 62,42.2 V42.8 A2.2,2.2 0 0 1 59.8,45 H34.2 A2.2,2.2 0 0 1 32,42.8 V42.2 A2.2,2.2 0 0 1 34.2,40 Z" android:fillColor="#8AB4F8" android:fillAlpha="1.0" />
+        <path android:pathData="M41.3,68.5 H66.7 A1.3,1.3 0 0 1 68,69.8 V69.8 A1.3,1.3 0 0 1 66.7,71.1 H41.3 A1.3,1.3 0 0 1 40,69.8 V69.8 A1.3,1.3 0 0 1 41.3,68.5 Z" android:fillColor="#FFFFFF" android:fillAlpha="0.85" />
+</vector>

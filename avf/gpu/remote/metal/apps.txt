@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# The apps' list (gpu-app-renderer.md, "The apps' Metal device"): with the boot argument avf-gpu-apps=1, a process named here (getprogname)
+# gets AVFRemoteMetal's device as its system device, its work on the tablet's GPU through the DarwinDroid app's pool of vsock ports. build-metal.sh
+# puts this file in AVFRemoteMetal.bundle/Contents/Resources; AVFSoftMetal reads it before it loads the bundle, and
+# AVFRemoteMetalSystemDevice for the port and the wait. A process not named here gets no device, as before.
+#
+#   NAME [PORT[-LAST] [SECONDS]]
+#
+# PORT-LAST the pool (default 5101-5104: the first port no other process holds; RemoteGpu.java serves each), SECONDS how long the
+# app's first Metal call waits for the DarwinDroid app to connect (default 5; then no device). Text from # on is skipped.
+# A flag /var/db/AVFRemoteMetal.NAME still comes first, for a process outside a sandbox.
+
+# They die in VFX on a nil MTLDevice without it (avf/out/app-compat/gp33).
+Weather
+Games
+# Telegram Desktop (Qt 6 RHI): without a device its Metal probe fails, it falls to Apple's software OpenGL, which it calls broken on
+# macOS 27, and aborts about 3 s after its window opens. With the device it draws with Metal (avf/out/app-compat/gp49x).
+Telegram
+# Maps draws its map with Metal: without a device the map is an empty background (gp47u); with it, since licensed-m2v-0005 and the
+# forwarded fences (op 58), the map draws (avf/out/gpu/app-metal-gp50).
+Maps
+# Geekbench 7 puts the GPU's name in its system information even for the CPU benchmark; without a device both its app and its
+# worker end with "string pointer is null" (avf/docs/reports/benchmark.md). The worker also runs the GPU (Metal) benchmark.
+Geekbench 7
+geekbench_aarch64

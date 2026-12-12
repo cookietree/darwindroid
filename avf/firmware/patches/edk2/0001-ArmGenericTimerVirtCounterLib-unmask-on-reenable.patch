@@ -1,0 +1,32 @@
+diff --git a/ArmPkg/Library/ArmGenericTimerVirtCounterLib/ArmGenericTimerVirtCounterLib.c b/ArmPkg/Library/ArmGenericTimerVirtCounterLib/ArmGenericTimerVirtCounterLib.c
+index 893125a1..d20c4daa 100644
+--- a/ArmPkg/Library/ArmGenericTimerVirtCounterLib/ArmGenericTimerVirtCounterLib.c
++++ b/ArmPkg/Library/ArmGenericTimerVirtCounterLib/ArmGenericTimerVirtCounterLib.c
+@@ -20,6 +20,11 @@ ArmGenericTimerEnableTimer (
+ 
+   TimerCtrlReg  = ArmReadCntvCtl ();
+   TimerCtrlReg |= ARM_ARCH_TIMER_ENABLE;
++  //
++  // AVF/GenieZone: the hypervisor sets IMASK when it injects the
++  // virtual timer interrupt and leaves unmasking to the guest (as Linux does).
++  //
++  TimerCtrlReg &= ~ARM_ARCH_TIMER_IMASK;
+   ArmWriteCntvCtl (TimerCtrlReg);
+ }
+ 
+@@ -29,6 +34,15 @@ ArmGenericTimerReenableTimer (
+   VOID
+   )
+ {
++  UINTN  TimerCtrlReg;
++
++  //
++  // AVF/GenieZone: unmask after each tick, see ArmGenericTimerEnableTimer.
++  //
++  TimerCtrlReg  = ArmReadCntvCtl ();
++  TimerCtrlReg |= ARM_ARCH_TIMER_ENABLE;
++  TimerCtrlReg &= ~ARM_ARCH_TIMER_IMASK;
++  ArmWriteCntvCtl (TimerCtrlReg);
+ }
+ 
+ VOID

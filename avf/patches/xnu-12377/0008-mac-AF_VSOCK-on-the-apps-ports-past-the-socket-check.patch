@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: avf <avf@localhost>
+Date: Tue, 8 Dec 2026 06:00:00 +0900
+Subject: [PATCH] mac: AF_VSOCK on the apps' ports past the socket checks with
+ avf-gpu-apps (Android AVF)
+
+Weather and Games die in VFX on a nil MTLDevice: no process but WindowServer gets a Metal device in the guest. The DarwinDroid app
+now serves an app process's Metal work on the tablet's GPU too, one connection per process on its own vsock port of a pool
+(avf/docs/reports/gpu-app-renderer.md, section "the apps' Metal device"): the process listens, the app connects. But apps run
+in sandboxes whose profiles have no rule for AF_VSOCK, as WindowServer's had none before 0005, so their socket(2) fails with
+EPERM.
+
+With the boot argument avf-gpu-apps (any value but 0), any credential may make an AF_VSOCK socket and bind it to a port of
+5101-5116, and an AF_VSOCK socket whose local port is one of those (the listening socket, and the connections accepted on it,
+which the vsock domain binds to the same port) passes the other socket checks. connect(2) keeps its check (0005's _windowserver
+rule only), so this opens no way out of the VM; a socket bound elsewhere, or connected out (which binds it to a port of its
+own), is checked as before past socket(2). Boots without the argument are unchanged. Applies on 0005.
+---
+ security/mac_socket.c | 75 +++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 73 insertions(+), 2 deletions(-)
+
+diff --git a/security/mac_socket.c b/security/mac_socket.c
+index e6739d0..3632d19 100644
+--- a/security/mac_socket.c
++++ b/security/mac_socket.c
+@@ -82,6 +82,9 @@
+ #include <sys/sysctl.h>
+ #include <sys/kpi_socket.h>
+ 
++#include <sys/vsock.h>
++#include <sys/vsock_domain.h>
++
+ #include <security/mac_internal.h>
+ #include <pexpert/pexpert.h>
+ 
+@@ -111,7 +114,72 @@ avf_vsock_exempt(kauth_cred_t cred, int domain)
+ 	return avf_vsock_windowserver && kauth_cred_getuid(cred) == AVF_WINDOWSERVER_UID;
+ }
+ 
++/*
++ * Android AVF: AF_VSOCK on the apps' ports, behind a second boot argument.
++ *
++ * Apps run in sandboxes whose profiles have no rule for AF_VSOCK either, so an app could not listen for the DarwinDroid app, which
++ * gives an app process the tablet's GPU as its Metal device (avf/docs/reports/gpu-app-renderer.md, section "the apps' Metal
++ * device"): one connection per process, each on its own port of a pool. With avf-gpu-apps (any value but 0) among the boot
++ * arguments, any credential may make an AF_VSOCK socket and bind it to a port of the pool, and an AF_VSOCK socket bound to such
++ * a port (the listening socket, and the connections accepted on it, which the vsock domain binds to the same port) passes the
++ * other checks. connect(2) is checked as before, so this opens no way out of the VM; an AF_VSOCK socket bound elsewhere, or
++ * connected out (which binds it to a port of its own), is checked as before past socket(2). The pool is wider than the DarwinDroid
++ * app's (5101-5104), so the app can serve more ports without a new kernel.
++ */
++#define AVF_APPS_PORT_FIRST 5101
++#define AVF_APPS_PORT_LAST 5116
++
++static int avf_vsock_apps = -1;   /* -1 until the boot arguments are read, then 0 or 1 */
++
++static int
++avf_vsock_apps_on(void)
++{
++	if (avf_vsock_apps < 0) {
++		char value[8] = "";
++		avf_vsock_apps = PE_parse_boot_arg_str("avf-gpu-apps", value, sizeof(value)) && strcmp(value, "0") != 0;
++	}
++	return avf_vsock_apps;
++}
++
++static int
++avf_vsock_apps_port(uint32_t port)
++{
++	return port >= AVF_APPS_PORT_FIRST && port <= AVF_APPS_PORT_LAST;
++}
++
++/* An AF_VSOCK socket bound to a port of the pool (its pcb's local port: one 32-bit read, set once by its bind or its accept). */
++static int
++avf_vsock_apps_socket(struct socket *so)
++{
++	const struct vsockpcb *pcb;
++
++	if (so == NULL || SOCK_DOM(so) != PF_VSOCK || !avf_vsock_apps_on()) {
++		return 0;
++	}
++	pcb = (const struct vsockpcb *)so->so_pcb;
++	return pcb != NULL && avf_vsock_apps_port(pcb->local_address.port);
++}
++
++/* A bind of an AF_VSOCK socket to a port of the pool. */
++static int
++avf_vsock_apps_bind(struct socket *so, const struct sockaddr *sockaddr)
++{
++	const struct sockaddr_vm *address = (const struct sockaddr_vm *)(const void *)sockaddr;
++
++	return so != NULL && SOCK_DOM(so) == PF_VSOCK && avf_vsock_apps_on() && sockaddr != NULL &&
++	       sockaddr->sa_family == AF_VSOCK && sockaddr->sa_len >= sizeof(*address) && avf_vsock_apps_port(address->svm_port);
++}
++
++/* _windowserver's sockets (above), and with avf-gpu-apps the sockets on the apps' ports */
+ #define AVF_VSOCK_EXEMPT(cred, so) \
++	do { \
++		if ((so) != NULL && (avf_vsock_exempt((cred), SOCK_DOM(so)) || avf_vsock_apps_socket(so))) { \
++			return 0; \
++		} \
++	} while (0)
++
++/* connect(2): _windowserver's only */
++#define AVF_VSOCK_EXEMPT_CONNECT(cred, so) \
+ 	do { \
+ 		if ((so) != NULL && avf_vsock_exempt((cred), SOCK_DOM(so))) { \
+ 			return 0; \
+@@ -171,6 +239,9 @@ mac_socket_check_bind(kauth_cred_t ucred, struct socket *so,
+ 	int error;
+ 
+ 	AVF_VSOCK_EXEMPT(ucred, so);
++	if (avf_vsock_apps_bind(so, sockaddr)) {
++		return 0;
++	}
+ 
+ #if SECURITY_MAC_CHECK_ENFORCE
+ 	/* 21167099 - only check if we allow write */
+@@ -190,7 +261,7 @@ mac_socket_check_connect(kauth_cred_t cred, struct socket *so,
+ {
+ 	int error;
+ 
+-	AVF_VSOCK_EXEMPT(cred, so);
++	AVF_VSOCK_EXEMPT_CONNECT(cred, so);
+ 
+ #if SECURITY_MAC_CHECK_ENFORCE
+ 	/* 21167099 - only check if we allow write */
+@@ -210,7 +281,7 @@ mac_socket_check_create(kauth_cred_t cred, int domain, int type, int protocol)
+ {
+ 	int error;
+ 
+-	if (avf_vsock_exempt(cred, domain)) {
++	if (avf_vsock_exempt(cred, domain) || (domain == PF_VSOCK && avf_vsock_apps_on())) {
+ 		return 0;
+ 	}
+ 
+-- 
+2.56.0
+

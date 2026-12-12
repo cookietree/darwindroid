@@ -1,0 +1,27 @@
+diff --git a/GunyahPkg/Library/BasePciCamLib/BasePciCamLib.inf b/GunyahPkg/Library/BasePciCamLib/BasePciCamLib.inf
+index a8aa17f..a41738f 100644
+--- a/GunyahPkg/Library/BasePciCamLib/BasePciCamLib.inf
++++ b/GunyahPkg/Library/BasePciCamLib/BasePciCamLib.inf
+@@ -28,3 +28,6 @@
+   BaseLib
+   DebugLib
+   IoLib
++
++[BuildOptions]
++  GCC:*_*_*_CC_FLAGS = -DDD_PCI_CAM_BASE=0x2E000000
+diff --git a/GunyahPkg/Library/BasePciCamLib/PciCamLib.c b/GunyahPkg/Library/BasePciCamLib/PciCamLib.c
+index 65bf2ee..1015cf8 100644
+--- a/GunyahPkg/Library/BasePciCamLib/PciCamLib.c
++++ b/GunyahPkg/Library/BasePciCamLib/PciCamLib.c
+@@ -26,7 +26,10 @@
+ //   2) PciBusDxe's BarExisted() raises TPL to HIGH_LEVEL before PCI config
+ //      read/write, and dynamic PCD access calls RaiseTpl(TPL_NOTIFY) internally
+ //
+-STATIC UINTN  mPciCamBaseAddress = 0x10000;
++#ifndef DD_PCI_CAM_BASE
++#define DD_PCI_CAM_BASE  0x10000
++#endif
++STATIC UINTN  mPciCamBaseAddress = DD_PCI_CAM_BASE;
+ STATIC UINTN  mPciCamConfigSize  = 0x1000000;
+ 
+ /**

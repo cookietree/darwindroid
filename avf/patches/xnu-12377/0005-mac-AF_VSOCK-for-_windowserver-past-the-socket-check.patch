@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: avf <avf@localhost>
+Date: Mon, 7 Dec 2026 06:00:00 +0900
+Subject: [PATCH] mac: AF_VSOCK for _windowserver past the socket checks with
+ avf-gpu-ws (Android AVF)
+
+WindowServer enters its sandbox (com.apple.WindowServer.sb, deny default) first thing in main, before SLXServer loads any Metal
+plugin, and the profile allows no AF_VSOCK socket: the WindowServer dry run's socket(AF_VSOCK, SOCK_STREAM, 0) failed with EPERM
+while the same bridge as root worked. vsock is how WindowServer would reach the DarwinDroid app, which runs its Metal work on the tablet's
+GPU (avf/docs/reports/gpu-app-renderer.md, WindowServer milestone 1).
+
+With the boot argument avf-gpu-ws (any value but 0), each mac_socket_check_* returns 0 for an AF_VSOCK socket when the credential's
+effective uid is 88 (_windowserver; WindowServer seteuid()s to it before entering the sandbox). Other sockets, other processes and
+boots without the argument go through the MAC policies as before. security/mac_socket.c is the same file (blob d1781e3) in every
+public xnu-12377 tag.
+---
+ security/mac_socket.c | 62 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 62 insertions(+)
+
+diff --git a/security/mac_socket.c b/security/mac_socket.c
+index d1781e3..e6739d0 100644
+--- a/security/mac_socket.c
++++ b/security/mac_socket.c
+@@ -83,12 +83,48 @@
+ #include <sys/kpi_socket.h>
+ 
+ #include <security/mac_internal.h>
++#include <pexpert/pexpert.h>
++
++/*
++ * Android AVF: AF_VSOCK past the MAC policies for _windowserver, behind a boot argument.
++ *
++ * WindowServer enters its sandbox (com.apple.WindowServer.sb, deny default) before anything else, and the profile has no rule for
++ * AF_VSOCK, so its socket(2) failed with EPERM. Through vsock it reaches the DarwinDroid app on the host, which runs its Metal work on the
++ * tablet's GPU (avf/docs/reports/gpu-app-renderer.md, WindowServer milestone 1). With avf-gpu-ws (any value but 0) among the boot
++ * arguments, the socket checks below let a credential whose effective uid is 88 (_windowserver) use AF_VSOCK sockets. Every other
++ * socket, every other process, and every boot without the argument are checked as before.
++ */
++#define AVF_WINDOWSERVER_UID 88
++
++static int avf_vsock_windowserver = -1;   /* -1 until the boot arguments are read, then 0 or 1 */
++
++static int
++avf_vsock_exempt(kauth_cred_t cred, int domain)
++{
++	if (domain != PF_VSOCK || cred == NULL) {
++		return 0;
++	}
++	if (avf_vsock_windowserver < 0) {
++		char value[8] = "";
++		avf_vsock_windowserver = PE_parse_boot_arg_str("avf-gpu-ws", value, sizeof(value)) && strcmp(value, "0") != 0;
++	}
++	return avf_vsock_windowserver && kauth_cred_getuid(cred) == AVF_WINDOWSERVER_UID;
++}
++
++#define AVF_VSOCK_EXEMPT(cred, so) \
++	do { \
++		if ((so) != NULL && avf_vsock_exempt((cred), SOCK_DOM(so))) { \
++			return 0; \
++		} \
++	} while (0)
+ 
+ int
+ mac_socket_check_accept(kauth_cred_t cred, struct socket *so)
+ {
+ 	int error;
+ 
++	AVF_VSOCK_EXEMPT(cred, so);
++
+ #if SECURITY_MAC_CHECK_ENFORCE
+ 	/* 21167099 - only check if we allow write */
+ 	if (!mac_socket_enforce) {
+@@ -108,6 +144,8 @@ mac_socket_check_accepted(kauth_cred_t cred, struct socket *so)
+ 	struct sockaddr *sockaddr;
+ 	int error;
+ 
++	AVF_VSOCK_EXEMPT(cred, so);
++
+ #if SECURITY_MAC_CHECK_ENFORCE
+ 	/* 21167099 - only check if we allow write */
+ 	if (!mac_socket_enforce) {
+@@ -132,6 +170,8 @@ mac_socket_check_bind(kauth_cred_t ucred, struct socket *so,
+ {
+ 	int error;
+ 
++	AVF_VSOCK_EXEMPT(ucred, so);
++
+ #if SECURITY_MAC_CHECK_ENFORCE
+ 	/* 21167099 - only check if we allow write */
+ 	if (!mac_socket_enforce) {
+@@ -150,6 +190,8 @@ mac_socket_check_connect(kauth_cred_t cred, struct socket *so,
+ {
+ 	int error;
+ 
++	AVF_VSOCK_EXEMPT(cred, so);
++
+ #if SECURITY_MAC_CHECK_ENFORCE
+ 	/* 21167099 - only check if we allow write */
+ 	if (!mac_socket_enforce) {
+@@ -168,6 +210,10 @@ mac_socket_check_create(kauth_cred_t cred, int domain, int type, int protocol)
+ {
+ 	int error;
+ 
++	if (avf_vsock_exempt(cred, domain)) {
++		return 0;
++	}
++
+ #if SECURITY_MAC_CHECK_ENFORCE
+ 	/* 21167099 - only check if we allow write */
+ 	if (!mac_socket_enforce) {
+@@ -184,6 +230,8 @@ mac_socket_check_ioctl(kauth_cred_t cred, struct socket *so, u_long cmd)
+ {
+ 	int error;
+ 
++	AVF_VSOCK_EXEMPT(cred, so);
++
+ #if SECURITY_MAC_CHECK_ENFORCE
+ 	/* 21167099 - only check if we allow write */
+ 	if (!mac_socket_enforce) {
+@@ -201,6 +249,8 @@ mac_socket_check_stat(kauth_cred_t cred, struct socket *so)
+ {
+ 	int error;
+ 
++	AVF_VSOCK_EXEMPT(cred, so);
++
+ #if SECURITY_MAC_CHECK_ENFORCE
+ 	/* 21167099 - only check if we allow write */
+ 	if (!mac_socket_enforce) {
+@@ -218,6 +268,8 @@ mac_socket_check_listen(kauth_cred_t cred, struct socket *so)
+ {
+ 	int error;
+ 
++	AVF_VSOCK_EXEMPT(cred, so);
++
+ #if SECURITY_MAC_CHECK_ENFORCE
+ 	/* 21167099 - only check if we allow write */
+ 	if (!mac_socket_enforce) {
+@@ -235,6 +287,8 @@ mac_socket_check_receive(kauth_cred_t cred, struct socket *so)
+ {
+ 	int error;
+ 
++	AVF_VSOCK_EXEMPT(cred, so);
++
+ #if SECURITY_MAC_CHECK_ENFORCE
+ 	/* 21167099 - only check if we allow write */
+ 	if (!mac_socket_enforce) {
+@@ -252,6 +306,8 @@ mac_socket_check_received(kauth_cred_t cred, struct socket *so, struct sockaddr
+ {
+ 	int error;
+ 
++	AVF_VSOCK_EXEMPT(cred, so);
++
+ #if SECURITY_MAC_CHECK_ENFORCE
+ 	/* 21167099 - only check if we allow write */
+ 	if (!mac_socket_enforce) {
+@@ -270,6 +326,8 @@ mac_socket_check_send(kauth_cred_t cred, struct socket *so,
+ {
+ 	int error;
+ 
++	AVF_VSOCK_EXEMPT(cred, so);
++
+ #if SECURITY_MAC_CHECK_ENFORCE
+ 	/* 21167099 - only check if we allow write */
+ 	if (!mac_socket_enforce) {
+@@ -288,6 +346,8 @@ mac_socket_check_setsockopt(kauth_cred_t cred, struct socket *so,
+ {
+ 	int error;
+ 
++	AVF_VSOCK_EXEMPT(cred, so);
++
+ #if SECURITY_MAC_CHECK_ENFORCE
+ 	/* 21167099 - only check if we allow write */
+ 	if (!mac_socket_enforce) {
+@@ -306,6 +366,8 @@ mac_socket_check_getsockopt(kauth_cred_t cred, struct socket *so,
+ {
+ 	int error;
+ 
++	AVF_VSOCK_EXEMPT(cred, so);
++
+ #if SECURITY_MAC_CHECK_ENFORCE
+ 	/* 21167099 - only check if we allow write */
+ 	if (!mac_socket_enforce) {
+-- 
+2.56.0
+

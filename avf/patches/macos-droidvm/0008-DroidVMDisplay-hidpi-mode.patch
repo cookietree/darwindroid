@@ -1,0 +1,85 @@
+DroidVMDisplay: a HiDPI (2x) display on a HiDPI-sized framebuffer
+
+WindowServer (SkyLight's GenerateModeListForDisplay, macOS 26) makes the mode list of an IOMobileFramebuffer display from the
+CoreAnimation display's modes (one per timing; here the boot framebuffer's size) and adds, for that native size, a 2x mode that
+looks like half of it, unless the display's ParavirtDisplayPrefs (read for an AppleParavirtDisplay service only) has scaleFactor 1.
+scaleFactor 2 also makes the default mode a 2x one; without the key the default is the scale whose points per inch come nearer 110
+(29 cm wide here: 224 ppi at 2560 pixels, so 2x). It also adds 1x modes of other sizes (scale-resolutions or a generated list)
+whenever their scale against the native size is inside CoreAnimation's range for the display (1 / RGBLayer_MinScaleFraction to
+RGBLayer_MaxScale of IOMFBScalingLimits; 1/4 to 4 here). That is how the earlier test (app extra fb=2560x1600) came up in a
+1280x800 1x mode drawn into the top-left quarter: such a mode exists, and WindowServer's saved configuration for this display's
+UUID (always 1280x800 1x until then) picked it. This driver cannot scale, so no such mode can be shown.
+
+Gate: boot-arg droidvm-display-scale (0 or absent: automatic, 1: 1x, 2: HiDPI). Automatic is HiDPI for a boot framebuffer of at
+least 2048x1280, which only the app's Sharp setting (darwindroid.fb=2560x1600) gives; the app cannot change boot-args, which the boot
+disk holds, but it does choose the framebuffer. With HiDPI:
+- ParavirtDisplayPrefs gets scaleFactor 2.
+- IOMFBScalingLimits gets RGBLayer_MinScaleFraction 1 and RGBLayer_MaxScale 1: no 1x scaled modes, so a saved 1280x800 1x
+  configuration cannot be restored and the modes are 2560x1600 at 2x (the default) and at 1x.
+droidvm-display-scale=1 publishes scaleFactor 1 (no HiDPI modes) and today's limits. With a 1280x800 framebuffer and no boot-arg
+nothing changes: the same limits, an empty ParavirtDisplayPrefs, no new log line. The touch screen's display UUID stays the same.
+
+New line in the kernel log (HiDPI or the boot-arg only): "DroidVMDisplay: scale 2 (droidvm-display-scale=0): HiDPI, looks like
+half the framebuffer". Analysis: avf/docs/reports/hidpi.md.
+
+Applied to the macOS-DroidVM tree by avf/k27/build.sh, after 0007.
+
+diff --git a/overlay/kext/DroidVMDisplay/DroidVMDisplay.cpp b/overlay/kext/DroidVMDisplay/DroidVMDisplay.cpp
+index 8c95ff3..433ac77 100644
+--- a/overlay/kext/DroidVMDisplay/DroidVMDisplay.cpp
++++ b/overlay/kext/DroidVMDisplay/DroidVMDisplay.cpp
+@@ -281,7 +281,11 @@ private:
+     // The refresh rate of the timing published (boot-arg droidvm-display-hz, 30 to 240): the app's window shows 120 Hz (its gpu-0
+     // screen's refresh rate).
+     uint32_t fRefreshHz;
+-    static constexpr uint32_t kWidthMM = 286, kHeightMM = 179;   // a 13.3-inch 16:10 panel: about 114 dpi at 1280x800
++    // The display's scale for WindowServer (boot-arg droidvm-display-scale): 2 is a HiDPI ("Retina") display, drawn at 2x; 1 a 1x
++    // one, today's display. 0 (the default) picks 2 for a boot framebuffer of at least 2048x1280 (looks like 1024x640 or more at
++    // 2x; the app's Sharp setting gives 2560x1600) and today's display otherwise. See createDisplayAttributes.
++    uint32_t fScaleArg, fScale;
++    static constexpr uint32_t kWidthMM = 286, kHeightMM = 179;   // a 13.3-inch 16:10 panel: about 114 dpi at 1280x800, 227 at 2560x1600
+     static constexpr uint32_t kColorID = 100, kTimingID = 1000;  // AppleParavirtDisplay's IDs of its first color and timing element
+ 
+     bool clean_queue_gated();
+@@ -469,6 +473,16 @@ bool DroidVMDisplay::start(IOService *provider)
+     }
+     fScanout = reinterpret_cast<uint8_t *>(fScanoutMap->getVirtualAddress());
+     IOLog("DroidVMDisplay: scanout %#lx %lux%lu row %lu\n", fVideo.v_baseAddr, fVideo.v_width, fVideo.v_height, fVideo.v_rowBytes);
++    fScaleArg = 0;
++    PE_parse_boot_argn("droidvm-display-scale", &fScaleArg, sizeof(fScaleArg));
++    if (fScaleArg > 2)
++        fScaleArg = 0;
++    fScale = fScaleArg ? fScaleArg : fVideo.v_width >= 2048 && fVideo.v_height >= 1280 ? 2 : 1;
++    if (fScale == 2 && (fVideo.v_width < 1600 || fVideo.v_height < 1000))   // half of it would be smaller than 800x500
++        fScale = 1;
++    if (fScale == 2 || fScaleArg)
++        IOLog("DroidVMDisplay: scale %u (droidvm-display-scale=%u): %s\n", fScale, fScaleArg,
++              fScale == 2 ? "HiDPI, looks like half the framebuffer" : "1x, no HiDPI modes");
+     // Clear to a solid colour until the first frame: the boot console's text goes away and the screen shows that this mapping reaches it.
+     for (unsigned long y = 0; y < fVideo.v_height; y++) {
+         auto *row = reinterpret_cast<volatile uint32_t *>(fScanout + y * fVideo.v_rowBytes);
+@@ -1732,10 +1746,22 @@ bool DroidVMDisplay::createDisplayAttributes()
+               appendNumber(sourceLimits, "MaxSrcRectWidth", 8192) && appendNumber(sourceLimits, "MaxSrcRectTotal", 0) &&
+               appendNumber(sourceLimits, "IOMFBMaxCompressedSizeInBytes", 0)))
+             break;
+-        if (!(appendNumber(scalingLimits, "RGBLayer_MinScaleFraction", 4) && appendNumber(scalingLimits, "RGBLayer_MaxScale", 4)))
++        // HiDPI (fScale 2): no scaling either way. This driver copies the swapped surface 1:1 (a smaller one into the top-left
++        // corner), so a mode drawn smaller or larger than the framebuffer and scaled by the display pipe cannot be shown. CoreAnimation
++        // takes 1 / RGBLayer_MinScaleFraction and RGBLayer_MaxScale as the display's scale range, and WindowServer offers a scaled
++        // mode only inside it: with 1 and 1 the modes left are the framebuffer's own size at 1x and at 2x (looks like half of it).
++        // Without it the range stays 1/4 to 4, as always (a 1280x800 1x mode on a 2560x1600 framebuffer, the earlier test).
++        const unsigned scaling = fScale == 2 ? 1 : 4;
++        if (!(appendNumber(scalingLimits, "RGBLayer_MinScaleFraction", scaling) && appendNumber(scalingLimits, "RGBLayer_MaxScale", scaling)))
+             break;
+         setProperty("IOMFBUUID", "44726F69-6456-4D00-0000-000000000001");
+-        if (OSDictionary *prefs = OSDictionary::withCapacity(0)) {   // paravirtualized for WindowServer (see the class registration)
++        // Paravirtualized for WindowServer (see the class registration). Its one key WindowServer reads when it makes the mode list
++        // (GenerateModeListForDisplay) is scaleFactor: 1 allows no HiDPI modes, 2 allows them and makes the default mode one of
++        // them; without it HiDPI modes are allowed and the default is the scale whose points per inch come nearer 110. Empty, as
++        // always, unless droidvm-display-scale is given or the framebuffer is HiDPI-sized.
++        if (OSDictionary *prefs = OSDictionary::withCapacity(1)) {
++            if (fScale == 2 || fScaleArg)
++                appendNumber(prefs, "scaleFactor", fScale);
+             setProperty("ParavirtDisplayPrefs", prefs);
+             prefs->release();
+         }

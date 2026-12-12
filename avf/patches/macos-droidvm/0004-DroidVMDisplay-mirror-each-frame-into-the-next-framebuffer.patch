@@ -1,0 +1,389 @@
+DroidVMDisplay: copy each CPU-composited frame into the framebuffer WindowServer draws next (no GPU)
+
+Without the virtio-gpu, SkyLight composites on the CPU (CompositorSW) and draws only what changed into the framebuffer it is given,
+as into a single framebuffer that keeps the last frame. QuartzCore gives it its two framebuffers in turn, so each frame's changes
+went into one of them and the other kept the older picture there. A trace of the swaps (0003) on the tablet: surfaces A and B
+alternate, and with a Terminal printing the date the display stream had about 100 tiles per frame going back to the picture of
+two frames before (the Safari window active in one framebuffer and inactive in the other, the Dock before and after the Terminal
+opened). Answering swap_wait busy for the swap on screen (debug.droidvm_display_release=0) changed nothing.
+
+Off by default (debug.droidvm_display_mirror=0): with three framebuffers in turn the one swapped before is not always the one
+WindowServer draws into next, and avf/metal/AVFSoftMetal.mm now copies the last frame into the framebuffer CompositorSW is about to
+draw into, in WindowServer. With no virtio-gpu and debug.droidvm_display_mirror=1:
+  - the copy thread writes the rows it copies from the swapped surface into the surface swapped before it as well (the one
+    WindowServer draws into next), when both have the same size, row length and format (BGRA or RGhA);
+  - the swap completes, which releases that surface to WindowServer, only once the copy thread is done with both
+    (completeAfterCopy_gated, through the work loop), and the next queued swap is programmed then;
+  - swap_wait no longer answers done early for the swap on screen (WindowServer could otherwise draw into a surface being
+    mirrored into);
+  - surface mappings are writable where the memory allows (kIODirectionIn).
+
+Applied to the macOS-DroidVM tree by avf/k27/build.sh, after 0003.
+
+--- a/overlay/kext/DroidVMDisplay/DroidVMDisplay.cpp
++++ b/overlay/kext/DroidVMDisplay/DroidVMDisplay.cpp
+@@ -44,7 +44,7 @@
+ //   debug.droidvm_display_release  1 (default): swap_wait answers done for the swap on screen once it is copied; 0: only once a
+ //                                  later swap replaces it, as for a display controller
+ // (Spelled out: the kernel's own SYSCTL_UINT marks a node permanent, which sysctl_register_oid refuses.)
+-static unsigned gTrace = 0, gEarlyRelease = 1;
++static unsigned gTrace = 0, gEarlyRelease = 1, gMirror = 0;
+ static struct sysctl_oid sysctl__debug_droidvm_display_trace = {
+     .oid_parent = &sysctl__debug_children, .oid_number = OID_AUTO, .oid_kind = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2),
+     .oid_arg1 = &gTrace, .oid_arg2 = 0, .oid_name = "droidvm_display_trace", .oid_handler = sysctl_handle_int, .oid_fmt = "IU",
+@@ -54,6 +54,15 @@
+     .oid_parent = &sysctl__debug_children, .oid_number = OID_AUTO, .oid_kind = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2),
+     .oid_arg1 = &gEarlyRelease, .oid_arg2 = 0, .oid_name = "droidvm_display_release", .oid_handler = sysctl_handle_int,
+     .oid_fmt = "IU", .oid_descr = "DroidVMDisplay: the swap on screen is done once copied", .oid_version = SYSCTL_OID_VERSION,
++};
++// debug.droidvm_display_mirror  1: copy each CPU-composited frame into the surface WindowServer draws the next one into
++//                               (copySurface); 0 (default): off, each framebuffer keeps what WindowServer drew into it (AVFSoftMetal
++//                               copies the last frame into the next framebuffer in WindowServer, which knows which one it is)
++static struct sysctl_oid sysctl__debug_droidvm_display_mirror = {
++    .oid_parent = &sysctl__debug_children, .oid_number = OID_AUTO,
++    .oid_kind = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), .oid_arg1 = &gMirror, .oid_arg2 = 0,
++    .oid_name = "droidvm_display_mirror", .oid_handler = sysctl_handle_int, .oid_fmt = "IU",
++    .oid_descr = "DroidVMDisplay: copy each frame into the next framebuffer", .oid_version = SYSCTL_OID_VERSION,
+ };
+ static uint32_t traceID(const void *pointer) {return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(pointer) >> 4);}
+ 
+@@ -240,18 +249,19 @@
+     bool fCursorVisible;
+     bool fSoftCursor;   // no virtio-gpu cursor plane (Android AVF): copySurface blends the cursor into the scanout
+     uint64_t fCursorUpdates, fCursorMoves;
+-    void copySurface(IOSurface *, bool refresh = false);
++    void copySurface(IOSurface *, bool refresh = false, IOSurface *mirror = nullptr);
+     void drawSoftCursor();
+     void eraseSoftCursor();
+     bool scanOut(IOSurface *);
+     struct ScanoutResource;
+     ScanoutResource *scanoutResource(IOSurface *, uint32_t format);
+     bool releaseResource(ScanoutResource &);
+-    void requestCopy(IOSurface *, bool refresh, uint64_t work = 0);
++    void requestCopy(IOSurface *, bool refresh, uint64_t work = 0, IOSurface *mirror = nullptr, bool complete = false);
++    void completeAfterCopy_gated();
+     void waitForCopy();
+     void copyLoop();
+     static void copyThreadMain(void *, wait_result_t);
+-    const uint8_t *surfaceBytes(IOSurface *, IOMemoryDescriptor *);
++    uint8_t *surfaceBytes(IOSurface *, IOMemoryDescriptor *, bool *writable = nullptr);
+     void releaseSurfaceMaps();
+     void stopCopies();
+     bool createDisplayAttributes();
+@@ -315,6 +325,7 @@
+         IOSurface *surface;   // retained while mapped
+         IOMemoryMap *map;
+         uint64_t used;
++        bool writable;
+     };
+     static constexpr unsigned kSurfaceMaps = 4;
+     SurfaceMap fSurfaceMaps[kSurfaceMaps];
+@@ -342,6 +353,18 @@
+     uint64_t fCursorUnderWidth, fCursorUnderHeight;   // the copied area the saved pixels were clipped to; 0: nothing saved
+     uint64_t fShownWidth, fShownHeight, fShownCopyWidth, fShownCopyHeight;   // the desktop surface last copied, and the part copied
+     bool fCursorRedraw;
++    // The mirror (no virtio-gpu). SkyLight's CPU compositor (CompositorSW) draws only what changed into the framebuffer it is
++    // given, as into a single framebuffer that keeps the last frame; QuartzCore gives it its two in turn. Each frame went into one
++    // of the two, and the other kept the older picture where it changed: the screen flipped between the frame and an older one at
++    // each swap (a window active in one, inactive in the other; the Dock before and after an app opened), and a still screen
++    // stayed half old. So each frame swapped is also copied into the surface swapped before it (the one WindowServer draws next),
++    // and the swap completes, which releases that surface to WindowServer, only once the copy thread is done with both
++    // (fCompletePending); swap_wait no longer answers done early for the swap on screen.
++    IOSurface *fCopyNextMirror;       // retained; the surface the next copy also goes into
++    bool fCopyNextComplete;           // the copy thread completes the current swap once the copy is done
++    bool fCompletePending;            // the current swap waits for its copy to complete
++    IOSurface *fMirrorExpected;       // the surface mirrored last, which the next swap should bring (diagnostic)
++    uint64_t fMirrors, fMirrorNs, fMirrorSkips, fMirrorMisses;
+     uint64_t fSubmitted, fStalled;          // swaps verified, VBL ticks with a queued swap clean_queue_gated did not hand over
+     SwapInfo fSwapInfo[kSwapInfoRing];   // held while kSwapInfoHeld is set, sent in order afterwards
+     // The surface on screen, copied again on the ticks without a swap, as a display controller scans out the buffer it shows. Core
+@@ -433,6 +456,7 @@
+     }
+     sysctl_register_oid(&sysctl__debug_droidvm_display_trace);
+     sysctl_register_oid(&sysctl__debug_droidvm_display_release);
++    sysctl_register_oid(&sysctl__debug_droidvm_display_mirror);
+     IOLog("DroidVMDisplay: started, display %ux%u at %u Hz\n", display_width(), display_height(), fRefreshHz);
+     return true;
+ }
+@@ -441,6 +465,7 @@
+ {
+     sysctl_unregister_oid(&sysctl__debug_droidvm_display_trace);
+     sysctl_unregister_oid(&sysctl__debug_droidvm_display_release);
++    sysctl_unregister_oid(&sysctl__debug_droidvm_display_mirror);
+     IOMobileFramebufferLegacy::stop(provider);
+     stopCopies();
+     releaseSurfaceMaps();
+@@ -586,6 +611,11 @@
+         if (fCopyWaits)
+             IOLog("DroidVMDisplay: %llu swaps waited for the copy of the previous surface, mean %llu us\n", fCopyWaits,
+                   fCopyWaitNs / fCopyWaits / 1000);
++        if (fMirrors || fMirrorSkips || fMirrorMisses)
++            IOLog("DroidVMDisplay: %llu frames mirrored into the next framebuffer, mean %llu us; %llu not mirrored, %llu swaps of "
++                  "another surface than the one mirrored into\n", fMirrors, fMirrors ? fMirrorNs / fMirrors / 1000 : 0, fMirrorSkips,
++                  fMirrorMisses);
++        fMirrors = fMirrorNs = 0;
+         if (fFlushes)
+             IOLog("DroidVMDisplay: %llu virtio-gpu flushes mean %llu us max %llu us, %llu commands; %llu frame gaps of 50-500 ms, longest %llu ms\n",
+                   fFlushes, fFlushNs / fFlushes / 1000, fFlushMaxNs / 1000, fGpu.commands(), fHitches, fFrameGapMaxNs / 1000000);
+@@ -626,7 +656,9 @@
+     if (gTrace & 2)
+         IOLog("DVT wait %u opt %#x = %#x last %u copied %llu/%llu\n", swapID, options, result, at<uint32_t>(this, 7164),
+               __atomic_load_n(&fCopyDone, __ATOMIC_ACQUIRE), __atomic_load_n(&fCopyAsked, __ATOMIC_ACQUIRE));
+-    if (result == kIOReturnBusy && gEarlyRelease && (options & 0x7fffffffu) == 0 && swapID == at<uint32_t>(this, 7164) &&
++    if (result == kIOReturnBusy && (gEarlyRelease >= 2 || (gEarlyRelease && !(gMirror && !fGpu.ready()))) &&
++        (options & 0x7fffffffu) == 0 &&
++        swapID == at<uint32_t>(this, 7164) &&
+         __atomic_load_n(&fCopyDone, __ATOMIC_ACQUIRE) >= __atomic_load_n(&fCopyAsked, __ATOMIC_ACQUIRE)) {   // copied: free
+         fWaitReleased++;
+         return kIOReturnSuccess;
+@@ -846,6 +878,7 @@
+         }
+         IOLog("\n");
+     }
++    bool deferred = false;   // the copy thread completes the swap (the mirror)
+     if (surface && area * 4 >= static_cast<uint64_t>(fVideo.v_width) * fVideo.v_height) {   // a quarter of the screen at least
+         if (!fFrames++)   // WindowServer's first frame: the verbose boot console stops drawing over the framebuffer (it goes to serial)
+             PE_initialize_console(nullptr, kPEDisableScreen);
+@@ -869,7 +902,16 @@
+         }
+         if (!fGpu.ready())
+             waitForCopy();
+-        requestCopy(surface, false, work);
++        IOSurface *mirror = nullptr;
++        if (!fGpu.ready() && gMirror) {
++            deferred = true;
++            mirror = fShown != surface ? fShown : nullptr;
++            if (fMirrorExpected && surface != fMirrorExpected)
++                fMirrorMisses++;
++            fMirrorExpected = mirror;
++            fCompletePending = true;   // set before the copy thread can finish (its completion waits for the gate held here)
++        }
++        requestCopy(surface, false, work, mirror, deferred);
+         if (gTrace & 1)
+             IOLog("DVT swap %u layers %#x s%08x serial %llu\n", at<uint32_t>(swap, 980), layers, traceID(surface),
+                   __atomic_load_n(&fCopyAsked, __ATOMIC_ACQUIRE));
+@@ -881,7 +923,21 @@
+         }
+         fRefreshLeft = kRefreshTicks;
+     }
+-    swap_complete_gated();
++    if (!deferred)
++        swap_complete_gated();
++}
++
++// The copy thread is done with the current swap's surface and the one it mirrored into: complete the swap (releasing the previous
++// surface), and program the next swap queued meanwhile now rather than at the next tick.
++void DroidVMDisplay::completeAfterCopy_gated()
++{
++    if (!fCompletePending)
++        return;
++    fCompletePending = false;
++    if (at<IOMFBSwapIORequest *>(this, kCurrentSwap))
++        swap_complete_gated();
++    if (at<IOMFBSwapIORequest *>(this, kSwapQueueFirst))
++        swap_begin_gated();
+ }
+ 
+ // 8-bit BGRA, 16-bit half-float RGBA, and 'b3a8': two planes, 10-bit extended-range BGR in 32 bits and 8-bit alpha (QuartzCore's
+@@ -901,16 +957,23 @@
+     return static_cast<uint8_t>((scaled + (1u << (shift - 1))) >> shift);
+ }
+ 
+-void DroidVMDisplay::requestCopy(IOSurface *surface, bool refresh, uint64_t work)
++void DroidVMDisplay::requestCopy(IOSurface *surface, bool refresh, uint64_t work, IOSurface *mirror, bool complete)
+ {
+     reinterpret_cast<OSObject *>(surface)->retain();
++    if (mirror)
++        reinterpret_cast<OSObject *>(mirror)->retain();
+     IOLockLock(fCopyLock);
+     IOSurface *skipped = fCopyNext;
+     if (skipped && refresh && !fCopyRefresh) {   // a swap's surface waiting is newer than the one on screen
+         IOLockUnlock(fCopyLock);
+         reinterpret_cast<OSObject *>(surface)->release();
++        if (mirror)
++            reinterpret_cast<OSObject *>(mirror)->release();
+         return;
+     }
++    IOSurface *skippedMirror = fCopyNextMirror;
++    fCopyNextMirror = mirror;
++    fCopyNextComplete = complete;   // (a swap completes after its copy, so no later swap replaces one that would complete)
+     fCopyNext = surface;
+     fCopyRefresh = refresh;
+     fCopyWork = work;
+@@ -923,6 +986,8 @@
+         fCopiesSkipped++;
+         reinterpret_cast<OSObject *>(skipped)->release();
+     }
++    if (skippedMirror)
++        reinterpret_cast<OSObject *>(skippedMirror)->release();
+ }
+ 
+ // The previous swap's surface is released when this one completes: a copy still reading it (the copy thread late, or a copy of
+@@ -972,6 +1037,10 @@
+         bool refresh = fCopyRefresh;
+         const uint64_t work = fCopyWork;
+         const uint64_t serial = fCopyNextSerial;
++        IOSurface *mirror = fCopyNextMirror;
++        const bool complete = fCopyNextComplete;
++        fCopyNextMirror = nullptr;
++        fCopyNextComplete = false;
+         fCopyNext = nullptr;
+         fCopying = surface;
+         fCursorRedraw = false;   // the copy draws the cursor where it is now
+@@ -996,13 +1065,20 @@
+                 fGpuLate++;
+         }
+         if (!scanOut(surface))
+-            copySurface(surface, refresh);
++            copySurface(surface, refresh, mirror);
+         IOLockLock(fCopyLock);
+         fCopying = nullptr;
+         if (serial)
+             __atomic_store_n(&fCopyDone, serial, __ATOMIC_RELEASE);
+         IOLockUnlock(fCopyLock);
+         reinterpret_cast<OSObject *>(surface)->release();
++        if (mirror)
++            reinterpret_cast<OSObject *>(mirror)->release();
++        if (complete)
++            getWorkLoop()->runAction([](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
++                static_cast<DroidVMDisplay *>(owner)->completeAfterCopy_gated();
++                return kIOReturnSuccess;
++            }, this);
+         IOLockLock(fCopyLock);
+     }
+     fCopyThreadDone = true;
+@@ -1010,14 +1086,16 @@
+     IOLockUnlock(fCopyLock);
+ }
+ 
+-// The kernel address of a surface's memory, mapped once for the next copies.
+-const uint8_t *DroidVMDisplay::surfaceBytes(IOSurface *surface, IOMemoryDescriptor *memory)
++// The kernel address of a surface's memory, mapped once for the next copies; writable (for the mirror) where the memory allows.
++uint8_t *DroidVMDisplay::surfaceBytes(IOSurface *surface, IOMemoryDescriptor *memory, bool *writable)
+ {
+     SurfaceMap *slot = &fSurfaceMaps[0];
+     for (SurfaceMap &entry : fSurfaceMaps) {
+         if (entry.surface == surface && entry.map->getMemoryDescriptor() == memory) {
+             entry.used = ++fSurfaceMapClock;
+-            return reinterpret_cast<const uint8_t *>(entry.map->getVirtualAddress());
++            if (writable)
++                *writable = entry.writable;
++            return reinterpret_cast<uint8_t *>(entry.map->getVirtualAddress());
+         }
+         if (entry.used < slot->used)
+             slot = &entry;
+@@ -1027,12 +1105,19 @@
+         reinterpret_cast<OSObject *>(slot->surface)->release();
+         *slot = {};
+     }
+-    IOMemoryMap *map = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly);
++    bool canWrite = (memory->getDirection() & kIODirectionIn) != 0;   // kIODirectionIn: the device may write it
++    IOMemoryMap *map = canWrite ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
++    if (!map) {
++        canWrite = false;
++        map = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly);
++    }
+     if (!map)
+         return nullptr;
+     reinterpret_cast<OSObject *>(surface)->retain();
+-    *slot = {surface, map, ++fSurfaceMapClock};
+-    return reinterpret_cast<const uint8_t *>(map->getVirtualAddress());
++    *slot = {surface, map, ++fSurfaceMapClock, canWrite};
++    if (writable)
++        *writable = canWrite;
++    return reinterpret_cast<uint8_t *>(map->getVirtualAddress());
+ }
+ 
+ void DroidVMDisplay::stopCopies()
+@@ -1044,11 +1129,14 @@
+     IOLockWakeup(fCopyLock, &fCopyNext, true);
+     while (!fCopyThreadDone)
+         IOLockSleep(fCopyLock, &fCopyThreadDone, THREAD_UNINT);
+-    IOSurface *left = fCopyNext;
++    IOSurface *left = fCopyNext, *leftMirror = fCopyNextMirror;
+     fCopyNext = nullptr;
++    fCopyNextMirror = nullptr;
+     IOLockUnlock(fCopyLock);
+     if (left)
+         reinterpret_cast<OSObject *>(left)->release();
++    if (leftMirror)
++        reinterpret_cast<OSObject *>(leftMirror)->release();
+     IOLockFree(fCopyLock);
+     fCopyLock = nullptr;
+ }
+@@ -1252,7 +1340,7 @@
+     }
+ }
+ 
+-void DroidVMDisplay::copySurface(IOSurface *surface, bool refresh)
++void DroidVMDisplay::copySurface(IOSurface *surface, bool refresh, IOSurface *mirror)
+ {
+     uint64_t width = ioSurfaceWidth(surface), height = ioSurfaceHeight(surface), rowBytes = ioSurfaceBytesPerRow(surface);
+     uint64_t base = ioSurfaceBaseOffset(surface);
+@@ -1317,6 +1405,29 @@
+         memory->complete();
+         return;
+     }
++    // The mirror (fCopyNextMirror): the same rows, as read, into the framebuffer WindowServer draws the next frame into.
++    uint8_t *mirrorBytes = nullptr;
++    IOMemoryDescriptor *mirrorMemory = nullptr;
++    uint64_t mirrorBase = 0;
++    if (mirror && (format == kFormatBGRA || format == kFormatRGhA) && width <= fVideo.v_width && height <= fVideo.v_height &&
++        ioSurfaceWidth(mirror) == width && ioSurfaceHeight(mirror) == height && ioSurfaceBytesPerRow(mirror) == rowBytes &&
++        ioSurfacePixelFormat(mirror) == format && (mirrorMemory = ioSurfaceMemory(mirror)) && mirrorMemory != memory &&
++        mirrorMemory->prepare() == kIOReturnSuccess) {
++        bool writable = false;
++        mirrorBytes = surfaceBytes(mirror, mirrorMemory, &writable);
++        if (mirrorBytes && writable) {
++            mirrorBase = ioSurfaceBaseOffset(mirror);
++        } else {
++            mirrorMemory->complete();
++            mirrorBytes = nullptr;
++        }
++    }
++    if (!mirrorBytes)
++        mirrorMemory = nullptr;
++    if (mirror && !mirrorBytes && fMirrorSkips++ < 4)
++        IOLog("DroidVMDisplay: no mirror into surface %llux%llu row %llu format %#x (frame %llux%llu row %llu format %#x)\n",
++              ioSurfaceWidth(mirror), ioSurfaceHeight(mirror), ioSurfaceBytesPerRow(mirror), ioSurfacePixelFormat(mirror),
++              width, height, rowBytes, format);
+     uint64_t lit = 0, raw = 0, center = 0;
+     const bool hash = gTrace & 1;
+     uint32_t digest = 0;
+@@ -1328,6 +1439,10 @@
+         if (format == kFormatBGRA) {
+             memcpy(fLine, source, copyWidth * 4);
+             lap(fReadNs);
++            if (mirrorBytes) {
++                memcpy(mirrorBytes + mirrorBase + y * rowBytes, fLine, copyWidth * 4);
++                lap(fMirrorNs);
++            }
+             memcpy(line, fLine, copyWidth * 4);
+             lap(fWriteNs);
+             if (hash && !(y & 7))
+@@ -1358,6 +1473,10 @@
+         }
+         memcpy(fRow, source, copyWidth * 8);
+         lap(fReadNs);
++        if (mirrorBytes) {
++            memcpy(mirrorBytes + mirrorBase + y * rowBytes, fRow, copyWidth * 8);
++            lap(fMirrorNs);
++        }
+         const uint64_t *pixels = reinterpret_cast<const uint64_t *>(fRow);
+         for (uint64_t x = 0; x < copyWidth; x++) {
+             uint64_t rgba = pixels[x];
+@@ -1378,8 +1497,13 @@
+                 digest = digest * 31 + fLine[x];
+     }
+     memory->complete();
++    if (mirrorMemory) {
++        mirrorMemory->complete();
++        fMirrors++;
++    }
+     if (hash)
+-        IOLog("DVT copy s%08x%s hash %08x\n", traceID(surface), refresh ? " refresh" : "", digest);
++        IOLog("DVT copy s%08x%s hash %08x mirror s%08x\n", traceID(surface), refresh ? " refresh" : "", digest,
++              mirrorBytes ? traceID(mirror) : 0);
+     fShownWidth = width;
+     fShownHeight = height;
+     fShownCopyWidth = copyWidth;

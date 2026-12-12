@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- What CoreMediaIO asks of a camera extension that launchd starts directly (avf/docs/reports/camera.md): the first lets it
+     register without the system extension daemon, the second lets it ask whether a client may use the camera. The kernel honours
+     them because the executable's CDHash is in the boot's trust cache. Put into the signature by ../sign-entitlements.py. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.private.cmio.extension.configuration</key>
+	<true/>
+	<key>com.apple.private.tcc.manager.check-by-audit-token</key>
+	<array>
+		<string>kTCCServiceCamera</string>
+	</array>
+</dict>
+</plist>

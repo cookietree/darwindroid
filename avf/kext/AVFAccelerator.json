@@ -1,0 +1,37 @@
+{
+  "name": "AVFAccelerator",
+  "bundle": "dev.darwindroid.driver.AVFAccelerator",
+  "version": "1.0.0",
+  "objects": "out/x12377/native-kexts/AVFAccelerator/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.iokit.IOGraphicsFamily": "1.0.0b1",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0"
+  },
+  "personalities": {
+    "AGXAccelerator": {
+      "CFBundleIdentifier": "dev.darwindroid.driver.AVFAccelerator",
+      "IOClass": "AGXAccelerator",
+      "IOProviderClass": "IOResources",
+      "IOResourceMatch": "IOBSD",
+      "IOMatchCategory": "IOAccelerator",
+      "MetalPluginName": "AVFSoftMetal",
+      "MetalPluginClassName": "AVFSoftMetalDevice"
+    }
+  },
+  "vtable": {
+    "class": "AGXAccelerator",
+    "base": "IOAccelerator",
+    "base_kext": "com.apple.iokit.IOGraphicsFamily",
+    "slots": 272,
+    "ignore_slots": [
+      16
+    ]
+  }
+}

@@ -1,0 +1,69 @@
+# What never enters the tree.
+# Rule: build output, device images, Apple material and anything machine-specific never enters the tree. When a new file
+# type turns up that must not be published, add it here before the first `git add`.
+
+# ---- build output -----------------------------------------------------------------------------------------------------------
+avf/out/
+out/
+build/
+__pycache__/
+*.py[cod]
+*.o
+*.a
+*.so
+*.dylib
+*.dex
+*.class
+*.apk
+*.aab
+*.idsig
+*.fd
+*.efi
+*.ko
+*.cpio
+*.cpio.gz
+target/
+
+# ---- Apple material (never publish: binaries, extracted frameworks, kernels, images, disassembly) ---------------------------
+*.ipsw
+*.dmg
+*.img
+*.img.gz
+*.img.new
+*.img.base
+*.patch.gz
+*.kc
+*.macho
+*.kernelcache
+*.im4p
+*.img4
+*.trustcache
+*.metallib
+*.bundle/
+*.kext/
+*.dSYM/
+*.heic
+dyld_shared_cache*
+disasm/
+*.disasm
+*.disasm.txt
+*.otool.txt
+*.hopper*
+*.i64
+*.idb
+
+# ---- secrets and machine-specific files ----------------------------------------------------------------------------------
+*.keystore
+*.jks
+*.p12
+*.pem
+*.key
+local.properties
+.env
+.env.*
+.claude/
+.orca/
+.vscode/
+.idea/
+*.swp
+.DS_Store

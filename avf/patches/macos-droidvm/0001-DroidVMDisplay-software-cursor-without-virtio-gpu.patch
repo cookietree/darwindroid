@@ -1,0 +1,118 @@
+DroidVMDisplay: draw the cursor in software when there is no virtio-gpu
+
+macOS-DroidVM's DroidVMDisplay (BSD-2-Clause-Patent) shows WindowServer's cursor layer on the virtio-gpu cursor plane. Android
+AVF's stock crosvm has no virtio-gpu, so DroidVMVirtioGpu's transport never starts and its lock is never allocated. The first
+cursor swap took that NULL lock in DroidVMVirtioGpu::resourceId() and panicked: a data abort at address 8, in WindowServer's
+swap_submit.
+
+Without the GPU, updateCursor now keeps the glyph (the same 64x64 crop) and copySurface blends it over the desktop it has just
+copied to the scanout. A cursor move copies the desktop again, which also clears the old position.
+
+Applied to the macOS-DroidVM tree by avf/k27/build.sh.
+
+--- a/overlay/kext/DroidVMDisplay/DroidVMDisplay.cpp
++++ b/overlay/kext/DroidVMDisplay/DroidVMDisplay.cpp
+@@ -218,8 +218,10 @@
+     int32_t fCursorX, fCursorY, fCursorOffsetX, fCursorOffsetY;
+     uint32_t fCursorCropX, fCursorCropY;
+     bool fCursorVisible;
++    bool fSoftCursor;   // no virtio-gpu cursor plane (Android AVF): copySurface blends the cursor into the scanout
+     uint64_t fCursorUpdates, fCursorMoves;
+     void copySurface(IOSurface *, bool refresh = false);
++    void drawSoftCursor(IOSurface *, uint64_t width, uint64_t height);
+     bool scanOut(IOSurface *);
+     struct ScanoutResource;
+     ScanoutResource *scanoutResource(IOSurface *, uint32_t format);
+@@ -628,6 +630,11 @@
+ 
+ IOReturn DroidVMDisplay::moveCursor(bool image)
+ {
++    if (fSoftCursor) {   // the next copy draws it: copy the desktop again, which also clears the old position
++        if (fShown && fCopyLock)
++            requestCopy(fShown, true);
++        return kIOReturnSuccess;
++    }
+     if (!fCursorResource)
+         return kIOReturnSuccess;
+     // WindowServer positions the cursor in the physical display mode, while its desktop surface can be scaled (e.g.
+@@ -670,12 +677,21 @@
+     // The Android app displays a 64x64 cursor view. macOS supplies a 128x128 canvas with the glyph inside transparent padding;
+     // send the glyph at its original pixel scale and account for the removed padding in its position.
+     constexpr uint32_t cursorSize = 64;
+-    if (!fCursorResource) {
++    if (!fCursorResource && !fSoftCursor) {
+         OSSafeReleaseNULL(fCursorPixels);
+         fCursorPixels = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+             static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous) | kIODirectionInOut, cursorSize * cursorSize * 4, 0xfffffffffffff000ULL);
+         if (!fCursorPixels)
+             return;
++        // Without the virtio-gpu (its transport never started, so not even its lock exists) there is no cursor plane to upload to.
++        if (!fGpu.ready()) {
++            IOLog("DroidVMDisplay: no virtio-gpu cursor plane: drawing the cursor in software\n");
++            fSoftCursor = true;
++            fCursorWidth = cursorSize;
++            fCursorHeight = cursorSize;
++        }
++    }
++    if (!fCursorResource && !fSoftCursor) {
+         uint32_t id = DroidVMVirtioGpu::resourceId();
+         struct { VirtioGpuHeader h; uint32_t id, format, width, height; }
+             create = {{0x101, 0, 0, 0, 0, {}}, id, 1 /* B8G8R8A8_UNORM */, cursorSize, cursorSize};
+@@ -715,7 +731,7 @@
+     fCursorCropY = top;
+     struct { VirtioGpuHeader h; VirtioGpuRect rect; uint64_t offset; uint32_t id, padding; }
+         transfer = {{0x105, 0, 0, 0, 0, {}}, {0, 0, cursorSize, cursorSize}, 0, fCursorResource, 0};
+-    if (fGpu.command(&transfer, sizeof(transfer)))
++    if (!fSoftCursor && fGpu.command(&transfer, sizeof(transfer)))
+         return;
+     reinterpret_cast<OSObject *>(surface)->retain();
+     if (fCursorSurface)
+@@ -1071,6 +1087,39 @@
+     return true;
+ }
+ 
++// The cursor glyph (fCursorPixels: 64x64 premultiplied BGRA, cropped as for the virtio-gpu cursor plane) over the desktop just
++// copied to the scanout, at moveCursor's position.
++void DroidVMDisplay::drawSoftCursor(IOSurface *surface, uint64_t width, uint64_t height)
++{
++    if (!fCursorPixels || !fVideo.v_width || !fVideo.v_height)
++        return;
++    int64_t x = static_cast<int64_t>(fCursorX) + fCursorOffsetX, y = static_cast<int64_t>(fCursorY) + fCursorOffsetY;
++    x = x * static_cast<int64_t>(ioSurfaceWidth(surface)) / static_cast<int64_t>(fVideo.v_width) + fCursorCropX;
++    y = y * static_cast<int64_t>(ioSurfaceHeight(surface)) / static_cast<int64_t>(fVideo.v_height) + fCursorCropY;
++    const uint32_t *glyph = static_cast<const uint32_t *>(fCursorPixels->getBytesNoCopy());
++    for (int64_t row = 0; row < fCursorHeight; row++) {
++        const int64_t ty = y + row;
++        if (ty < 0 || ty >= static_cast<int64_t>(height))
++            continue;
++        uint32_t *line = reinterpret_cast<uint32_t *>(fScanout + ty * fVideo.v_rowBytes);
++        for (int64_t column = 0; column < fCursorWidth; column++) {
++            const int64_t tx = x + column;
++            if (tx < 0 || tx >= static_cast<int64_t>(width))
++                continue;
++            const uint32_t source = glyph[row * fCursorWidth + column], alpha = source >> 24;
++            if (!alpha)
++                continue;
++            const uint32_t under = line[tx], keep = 255 - alpha;
++            uint32_t mixed = 0xff000000u;
++            for (unsigned shift = 0; shift < 24; shift += 8) {
++                uint32_t value = (source >> shift & 255) + ((under >> shift & 255) * keep + 127) / 255;
++                mixed |= (value > 255 ? 255 : value) << shift;
++            }
++            line[tx] = mixed;
++        }
++    }
++}
++
+ void DroidVMDisplay::copySurface(IOSurface *surface, bool refresh)
+ {
+     uint64_t width = ioSurfaceWidth(surface), height = ioSurfaceHeight(surface), rowBytes = ioSurfaceBytesPerRow(surface);
+@@ -1185,6 +1234,8 @@
+         lap(fWriteNs);
+     }
+     memory->complete();
++    if (fSoftCursor && fCursorVisible)
++        drawSoftCursor(surface, copyWidth, copyHeight);
+     uint64_t ns;
+     absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+     fCopies++;

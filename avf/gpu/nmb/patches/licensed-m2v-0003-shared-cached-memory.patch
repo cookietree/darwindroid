@@ -1,0 +1,846 @@
+SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+metal2vulkan runtime: a SharedCached memory class, host-cached memory for a caller that reads back what the GPU writes, with
+range flushes and invalidates where it is not coherent (applies to metal2vulkan 87a869f after AdrenoMetal bfb49d4's
+bridge/patches 0001-0014 and 0096 and licensed-m2v-0001-0002). On Mali-G925 (Galaxy Tab S11) host memory is coherent or cached,
+never both, and licensed-m2v-0002 put Shared storage in the coherent type, which the CPU reads uncached: the remote GPU app
+compared a 3.9 MiB buffer with its malloc shadow at 125 MiB/s against 10 GiB/s for malloc, about 13.5 ms per MiB of write-back.
+Shared storage itself stays as it is (the runtime's function tables, staging, fills and the bridge's own Shared buffers keep
+coherent memory); only a caller that asks gets the new class:
+- memory.rs: MemoryClass::SharedCached (no Metal counterpart), host_visible(); the pool keeps it as a third class (its arrays grow
+  to three) that the block-maker thread makes nothing of ahead of need (MemoryClass::AHEAD), mapped for the block's life like
+  Shared, never spilled, counted in the Shared gauges, and setting none of the gauges Shared alone sets (idle since, reserve,
+  long reuse). A take of it is a take of Shared where the two share a memory type (Core::pool_class), so a desktop GPU keeps one
+  pool. Memory::maintain flushes (vkFlushMappedMemoryRanges) or invalidates (vkInvalidateMappedMemoryRanges) a range of a
+  SharedCached block whose type is not host-coherent, widened to whole nonCoherentAtomSize units inside the block (blocks start
+  and end at multiples of the pool's granule); elsewhere it does nothing.
+- floor.rs: SHARED_CACHED_MEMORY (HOST_VISIBLE | HOST_CACHED); shared_cached_type takes, for a buffer of BUFFER_USAGE, the first
+  type with SHARED_MEMORY's flags (cached and coherent), else the first with HOST_VISIBLE | HOST_CACHED, else the Shared type.
+  memory_report: one line with every memory type's flags and heap and the type each class takes.
+- device.rs: Core holds that type, whether it is coherent, nonCoherentAtomSize and the report; memory_type(SharedCached);
+  Device::memory_report and Device::shared_cached_coherent.
+- buffer.rs: Buffer::flush_range, Buffer::invalidate_range, Buffer::memory_class (BufferObject::maintain_host); a new buffer's
+  zeros written by the CPU are flushed; did_modify_range of a buffer without a device copy flushes, so a replace of a texture
+  over the buffer (its host path ends there) reaches the GPU; is_shared() holds for SharedCached.
+- texture.rs: get_bytes of a texture over a buffer invalidates the rows before its host path reads them; a texture over a
+  SharedCached buffer has Shared storage, as it binds in place at the block's own memory type (core.memory_type(class)).
+- counters.rs: a SharedCached take counts at Site::SharedTake.
+- metal2vulkan-conformance, metal2vulkan-validation: their matches count SharedCached as Shared. api_signatures.tsv: the new
+  public items (the table was already missing five items of earlier patches, which this patch leaves to them).
+An invalidate drops what the host wrote to its units and did not flush, so a caller flushes each write at once. Nothing changes
+for a device whose Shared type is already host-cached, nor for any caller that does not ask for SharedCached. Checked with
+cargo check --locked for aarch64-linux-android and aarch64-apple-darwin (with the bridge), cargo check --tests of the runtime,
+conformance and validation crates, and the runtime's memory and floor unit tests on macOS, with a new floor test of the type
+choice and the report (four floor tests and the signature-table test fail the same way without this patch).
+
+diff --git a/crates/metal2vulkan-conformance/src/rt_side.rs b/crates/metal2vulkan-conformance/src/rt_side.rs
+index 10e104c..856c257 100644
+--- a/crates/metal2vulkan-conformance/src/rt_side.rs
++++ b/crates/metal2vulkan-conformance/src/rt_side.rs
+@@ -959,7 +959,9 @@ impl Side for RtSide<'_> {
+                     Failure::named("NoSuchHandle", format!("buffer {}", handle.0))
+                 })?;
+                 match block.class {
+-                    rt::MemoryClass::Shared => storage_mode(rt::StorageMode::Shared),
++                    rt::MemoryClass::Shared | rt::MemoryClass::SharedCached => {
++                        storage_mode(rt::StorageMode::Shared)
++                    }
+                     rt::MemoryClass::Private => storage_mode(rt::StorageMode::Private),
+                 }
+             }
+diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+index 1b12ab3..34ad30b 100644
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -297,6 +297,9 @@ impl Device {
+                             .add(from as usize)
+                             .write_bytes(0, (length - from) as usize)
+                     };
++                    // In SharedCached memory that is not host-coherent the zeros reach the GPU
++                    // (licensed-m2v-0003).
++                    block.memory.maintain(self.core(), offset + from, end, false)?;
+                     let nanos = crate::host_time() - started;
+                     (self.core().counters).timed(Part::ZeroWrite, length - from, nanos, false);
+                     if block.memory.len > MemoryClass::Shared.block_len() {
+@@ -650,6 +653,41 @@ impl Buffer {
+         self.inner.offset
+     }
+ 
++    /// No Metal counterpart (licensed-m2v-0003): the class of the block the buffer is in.
++    pub fn memory_class(&self) -> MemoryClass {
++        self.inner.block.memory.class
++    }
++
++    /// No Metal counterpart (licensed-m2v-0003): makes the host's writes to bytes
++    /// `start..start + length` of the buffer visible to the GPU, where its block is SharedCached
++    /// memory of a type that is not host-coherent (`vkFlushMappedMemoryRanges`); elsewhere it does
++    /// nothing. The range is clamped to the buffer and widened to whole `nonCoherentAtomSize` units,
++    /// which may reach a neighbour's bytes in the block: a flush writes back only what the host
++    /// wrote, so it changes none of them. Called after the host's writes and before the commit of
++    /// a command buffer that reads them.
++    ///
++    /// Err: [`Error::Vulkan`] where the call fails.
++    pub fn flush_range(&self, start: u64, length: u64) -> Result<(), Error> {
++        self.maintain(start, length, false)
++    }
++
++    /// No Metal counterpart (licensed-m2v-0003): makes the GPU's writes to bytes
++    /// `start..start + length` of the buffer visible to the host, where its block is SharedCached
++    /// memory of a type that is not host-coherent (`vkInvalidateMappedMemoryRanges`); elsewhere it
++    /// does nothing. Called after the command buffer that wrote them completes, before the host
++    /// reads them. The range is clamped to the buffer and widened to whole `nonCoherentAtomSize`
++    /// units: what the host wrote there and did not flush, its own or a neighbour's in the same
++    /// unit, is lost, so every writer of the block's bytes flushes right after it writes.
++    ///
++    /// Err: [`Error::Vulkan`] where the call fails.
++    pub fn invalidate_range(&self, start: u64, length: u64) -> Result<(), Error> {
++        self.maintain(start, length, true)
++    }
++
++    fn maintain(&self, start: u64, length: u64, invalidate: bool) -> Result<(), Error> {
++        BufferObject::maintain_host(self, start, start.saturating_add(length), invalidate)
++    }
++
+     /// The device it was made on.
+     pub(crate) fn device(&self) -> &Device {
+         &self.device
+@@ -687,6 +725,16 @@ pub(crate) trait BufferObject {
+             .address_out();
+     }
+ 
++    /// [`Buffer::flush_range`] (or, with `invalidate`, [`Buffer::invalidate_range`]) of bytes
++    /// `start..end` of the buffer, clamped to it (licensed-m2v-0003).
++    fn maintain_host(&self, start: u64, end: u64, invalidate: bool) -> Result<(), Error> {
++        let inner = self.object();
++        let end = end.min(inner.length);
++        let start = start.min(end);
++        let (from, to) = (inner.offset + start, inner.offset + end);
++        inner.block.memory.maintain(&inner.core, from, to, invalidate)
++    }
++
+     /// [`Buffer::did_modify_range`].
+     fn did_modify_range(&self, start: u64, length: u64) -> Result<(), Error> {
+         let inner = self.object();
+@@ -700,9 +748,14 @@ pub(crate) trait BufferObject {
+                 length,
+                 buffer_length: inner.length,
+             }))?;
+-        if inner.copy.is_none() || length == 0 {
++        if length == 0 {
+             return Ok(());
+         }
++        if inner.copy.is_none() {
++            // In SharedCached memory that is not host-coherent the host's bytes reach the GPU
++            // (licensed-m2v-0003): a replace of a texture over the buffer ends here.
++            return self.maintain_host(start, end, false);
++        }
+         inner.core.work.modify(inner, start, end)
+     }
+ 
+@@ -724,7 +777,7 @@ pub(crate) trait BufferObject {
+     /// Whether shaders reach the buffer in Shared memory, which the host reads.
+     fn is_shared(&self) -> bool {
+         let inner = self.object();
+-        inner.copy.is_none() && inner.block.memory.class == MemoryClass::Shared
++        inner.copy.is_none() && inner.block.memory.class.host_visible()
+     }
+ 
+     /// Its textures over its device copy in images of their own, where it is a Managed buffer
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 33b11e6..1206826 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -570,7 +570,7 @@ impl Site {
+     /// The site of the consumer's takes of `class` ([`Device::take_block`](crate::Device::take_block)).
+     pub(crate) fn take(class: crate::MemoryClass) -> Site {
+         match class {
+-            crate::MemoryClass::Shared => Site::SharedTake,
++            crate::MemoryClass::Shared | crate::MemoryClass::SharedCached => Site::SharedTake,
+             crate::MemoryClass::Private => Site::PrivateTake,
+         }
+     }
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 5307333..c8897e9 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -303,6 +303,14 @@ pub(crate) struct Core {
+     consumer_features: Vec<ConsumerFeature>,
+     pub(crate) queues: Queues,
+     pub(crate) memory_types: floor::MemoryTypes,
++    /// SharedCached storage's memory type (licensed-m2v-0003): [`floor::shared_cached_type`].
++    pub(crate) shared_cached_type: u32,
++    /// SharedCached storage's type is host-coherent: its flushes and invalidates are no-ops.
++    pub(crate) shared_cached_coherent: bool,
++    /// `nonCoherentAtomSize`: a flushed or invalidated range starts and ends at a multiple of it.
++    pub(crate) non_coherent_atom: u64,
++    /// [`floor::memory_report`]'s line for the device.
++    memory_report: String,
+     /// The device-local memory types, one bit each: a texture's image takes the first its
+     /// requirements allow.
+     pub(crate) device_local: u32,
+@@ -861,6 +869,21 @@ impl Device {
+                 return Err(error);
+             }
+         };
++        // SAFETY: as for `objects` (licensed-m2v-0003).
++        let shared_cached_type =
++            unsafe { floor::shared_cached_type(&device, &capabilities, memory_types.shared) };
++        let shared_cached_coherent = (capabilities.memory.memory_types_as_slice())
++            .get(shared_cached_type as usize)
++            .is_some_and(|kind| {
++                kind.property_flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT)
++            });
++        let non_coherent_atom = properties.properties.limits.non_coherent_atom_size.max(1);
++        let memory_report = floor::memory_report(
++            &capabilities.memory,
++            &memory_types,
++            shared_cached_type,
++            non_coherent_atom,
++        );
+ 
+         // SAFETY: the device was made with `count` queues of `family`.
+         let runtime = Arc::new(Mutex::new(unsafe { device.get_device_queue(family, 0) }));
+@@ -988,6 +1011,10 @@ impl Device {
+             consumer_features,
+             queues: Queues { runtime, present },
+             memory_types,
++            shared_cached_type,
++            shared_cached_coherent,
++            non_coherent_atom,
++            memory_report,
+             device_local,
+             unified_memory,
+             counters,
+@@ -1161,6 +1188,19 @@ impl Device {
+         self.shared.core.memory_types
+     }
+ 
++    /// No Metal counterpart (licensed-m2v-0003): one line naming every memory type of the device
++    /// with its flags and heap, and the type Private, Shared, SharedCached and the ring take.
++    pub fn memory_report(&self) -> &str {
++        &self.shared.core.memory_report
++    }
++
++    /// No Metal counterpart (licensed-m2v-0003): whether SharedCached storage's memory type is
++    /// host-coherent, so [`Buffer::flush_range`](crate::Buffer::flush_range) and
++    /// [`Buffer::invalidate_range`](crate::Buffer::invalidate_range) do nothing.
++    pub fn shared_cached_coherent(&self) -> bool {
++        self.shared.core.shared_cached_coherent
++    }
++
+     /// No Metal counterpart: the translator device creation built, which every pipeline state of
+     /// the device lowers its functions on: the physical device's queries with what creation
+     /// enables, under the identity domains. The modules of a state of a kernel function
+@@ -1836,6 +1876,18 @@ impl Core {
+         match class {
+             MemoryClass::Private => self.memory_types.private,
+             MemoryClass::Shared => self.memory_types.shared,
++            MemoryClass::SharedCached => self.shared_cached_type,
++        }
++    }
++
++    /// The class a take of `class` takes from (licensed-m2v-0003): Shared for a SharedCached take
++    /// where the two share a memory type, so the device keeps one pool of it; else `class`.
++    pub(crate) fn pool_class(&self, class: MemoryClass) -> MemoryClass {
++        match class {
++            MemoryClass::SharedCached if self.shared_cached_type == self.memory_types.shared => {
++                MemoryClass::Shared
++            }
++            class => class,
+         }
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 63fd52c..8f3f403 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -343,6 +343,13 @@ pub(crate) const SHARED_MEMORY: vk::MemoryPropertyFlags = vk::MemoryPropertyFlag
+         | vk::MemoryPropertyFlags::HOST_CACHED.as_raw(),
+ );
+ 
++/// The flags of the memory type [`SharedCached`](crate::MemoryClass::SharedCached) storage lives in
++/// (licensed-m2v-0003): memory the host maps and reads at the speed of its own memory, coherent or
++/// not. [`shared_cached_type`] prefers a type that is also host-coherent ([`SHARED_MEMORY`]'s).
++pub(crate) const SHARED_CACHED_MEMORY: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
++    vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw() | vk::MemoryPropertyFlags::HOST_CACHED.as_raw(),
++);
++
+ /// The flags of the memory type the parameter ring lives in: memory the GPU reads at its own speed
+ /// and the host writes without a flush.
+ pub(crate) const RING_MEMORY: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
+@@ -1588,6 +1595,102 @@ pub(crate) unsafe fn memory_types(
+     .map_err(|missing| BelowFloor { missing })
+ }
+ 
++/// The memory type of [`SharedCached`](crate::MemoryClass::SharedCached) storage on `device`
++/// (licensed-m2v-0003): for a buffer of [`BUFFER_USAGE`], the first type with [`SHARED_MEMORY`]'s
++/// flags, else the first with [`SHARED_CACHED_MEMORY`]'s, else `shared`, the Shared type.
++///
++/// # Safety
++///
++/// As for [`memory_types`].
++pub(crate) unsafe fn shared_cached_type(
++    device: &ash::Device,
++    capabilities: &Capabilities,
++    shared: u32,
++) -> u32 {
++    let buffer = vk::BufferCreateInfo::default()
++        .size(65_536)
++        .usage(BUFFER_USAGE)
++        .sharing_mode(vk::SharingMode::EXCLUSIVE);
++    let question = vk::DeviceBufferMemoryRequirements::default().create_info(&buffer);
++    let mut answer = vk::MemoryRequirements2::default();
++    // SAFETY: as in `memory_types`.
++    unsafe { device.get_device_buffer_memory_requirements(&question, &mut answer) };
++    choose_shared_cached(
++        &capabilities.memory,
++        answer.memory_requirements.memory_type_bits,
++        shared,
++    )
++}
++
++/// [`shared_cached_type`]'s choice among the types whose bit is set in `usable`.
++pub(crate) fn choose_shared_cached(
++    memory: &vk::PhysicalDeviceMemoryProperties,
++    usable: u32,
++    shared: u32,
++) -> u32 {
++    let first = |flags: vk::MemoryPropertyFlags| {
++        (0u32..)
++            .zip(memory.memory_types_as_slice())
++            .find(|(index, kind)| usable & (1 << index) != 0 && kind.property_flags.contains(flags))
++            .map(|(index, _)| index)
++    };
++    (first(SHARED_MEMORY).or_else(|| first(SHARED_CACHED_MEMORY))).unwrap_or(shared)
++}
++
++/// No Metal counterpart (licensed-m2v-0003): one line naming every memory type of `memory` with
++/// its flags and heap, then the type each class takes, as `type N = FLAGS heap H (SIZE MiB)`.
++pub(crate) fn memory_report(
++    memory: &vk::PhysicalDeviceMemoryProperties,
++    types: &MemoryTypes,
++    shared_cached: u32,
++    atom: u64,
++) -> String {
++    const SHORT: [(vk::MemoryPropertyFlags, &str); 6] = [
++        (vk::MemoryPropertyFlags::DEVICE_LOCAL, "DEVICE_LOCAL"),
++        (vk::MemoryPropertyFlags::HOST_VISIBLE, "HOST_VISIBLE"),
++        (vk::MemoryPropertyFlags::HOST_COHERENT, "HOST_COHERENT"),
++        (vk::MemoryPropertyFlags::HOST_CACHED, "HOST_CACHED"),
++        (vk::MemoryPropertyFlags::LAZILY_ALLOCATED, "LAZILY_ALLOCATED"),
++        (vk::MemoryPropertyFlags::PROTECTED, "PROTECTED"),
++    ];
++    let mut line = String::from("memory types:");
++    for (index, kind) in (0u32..).zip(memory.memory_types_as_slice()) {
++        let heap = memory.memory_heaps_as_slice().get(kind.heap_index as usize);
++        let names = (SHORT.iter())
++            .filter(|(flag, _)| kind.property_flags.contains(*flag))
++            .map(|(_, name)| *name)
++            .collect::<Vec<_>>()
++            .join("|");
++        line.push_str(&format!(
++            " type {index} = {} heap {} ({} MiB);",
++            if names.is_empty() { "0".to_owned() } else { names },
++            kind.heap_index,
++            heap.map_or(0, |heap| heap.size >> 20),
++        ));
++    }
++    let coherent = |index: u32| {
++        (memory.memory_types_as_slice().get(index as usize)).is_some_and(|kind| {
++            kind.property_flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT)
++        })
++    };
++    line.push_str(&format!(
++        " Private takes type {}, Shared type {}, SharedCached type {}{}, the ring type {}; \
++         nonCoherentAtomSize {atom}",
++        types.private,
++        types.shared,
++        shared_cached,
++        if shared_cached == types.shared {
++            " (the Shared type: SharedCached takes are Shared takes)"
++        } else if coherent(shared_cached) {
++            " (coherent: no flush or invalidate)"
++        } else {
++            " (not coherent: flushed and invalidated by range)"
++        },
++        types.ring,
++    ));
++    line
++}
++
+ /// For each of [`MemoryTypes`], the first memory type with its flags whose bit is set in `usable`,
+ /// or a [`Missing::MemoryType`] for each that has none.
+ pub(crate) fn choose(
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index c344a8b..4f7dd53 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -137,10 +137,26 @@ pub enum MemoryClass {
+     /// block's life. On a discrete GPU it is system memory the GPU reads across its bus, as on a
+     /// Mac with a discrete GPU.
+     Shared,
++    /// No Metal counterpart: `MTLStorageModeShared` memory the host reads at cache speed, mapped
++    /// for the block's life, for a caller that reads back much of what the GPU writes. Its type is
++    /// host-visible and host-cached, and host-coherent only where the device has such a type: on a
++    /// device whose host-cached types are not coherent (Arm Mali), the caller makes its writes
++    /// visible with [`Buffer::flush_range`](crate::Buffer::flush_range) and the GPU's with
++    /// [`Buffer::invalidate_range`](crate::Buffer::invalidate_range). Where the device's Shared type
++    /// is already host-cached, a take of this class is a take of Shared. Nothing in the runtime
++    /// takes it itself, and the block-maker thread makes none of its allocations ahead of need.
++    SharedCached,
+ }
+ 
+ impl MemoryClass {
+-    const ALL: [MemoryClass; 2] = [MemoryClass::Private, MemoryClass::Shared];
++    const ALL: [MemoryClass; 3] = [MemoryClass::Private, MemoryClass::Shared, MemoryClass::SharedCached];
++    /// The classes the block-maker thread keeps an allocation of ahead of need.
++    const AHEAD: [MemoryClass; 2] = [MemoryClass::Private, MemoryClass::Shared];
++
++    /// Whether the class's blocks are mapped for their life: Shared and SharedCached.
++    pub const fn host_visible(self) -> bool {
++        !matches!(self, MemoryClass::Private)
++    }
+ 
+     /// No Metal counterpart: the length of the allocations the device makes for the class ahead
+     /// of need, 16 MiB of either class.
+@@ -158,7 +174,7 @@ impl MemoryClass {
+     fn allocation_gauge(self) -> Gauge {
+         match self {
+             MemoryClass::Private => Gauge::PrivateAllocationBytes,
+-            MemoryClass::Shared => Gauge::SharedAllocationBytes,
++            MemoryClass::Shared | MemoryClass::SharedCached => Gauge::SharedAllocationBytes,
+         }
+     }
+ 
+@@ -166,7 +182,7 @@ impl MemoryClass {
+     fn idle_gauge(self) -> Gauge {
+         match self {
+             MemoryClass::Private => Gauge::PrivateIdleBytes,
+-            MemoryClass::Shared => Gauge::SharedIdleBytes,
++            MemoryClass::Shared | MemoryClass::SharedCached => Gauge::SharedIdleBytes,
+         }
+     }
+ 
+@@ -174,7 +190,7 @@ impl MemoryClass {
+     fn placed_gauge(self) -> Gauge {
+         match self {
+             MemoryClass::Private => Gauge::PrivatePlacedBytes,
+-            MemoryClass::Shared => Gauge::SharedPlacedBytes,
++            MemoryClass::Shared | MemoryClass::SharedCached => Gauge::SharedPlacedBytes,
+         }
+     }
+ 
+@@ -182,7 +198,7 @@ impl MemoryClass {
+     pub(crate) fn buffer_gauge(self) -> Gauge {
+         match self {
+             MemoryClass::Private => Gauge::PrivateBufferBytes,
+-            MemoryClass::Shared => Gauge::SharedBufferBytes,
++            MemoryClass::Shared | MemoryClass::SharedCached => Gauge::SharedBufferBytes,
+         }
+     }
+ 
+@@ -190,6 +206,7 @@ impl MemoryClass {
+         match self {
+             MemoryClass::Private => 0,
+             MemoryClass::Shared => 1,
++            MemoryClass::SharedCached => 2,
+         }
+     }
+ }
+@@ -398,6 +415,50 @@ pub(crate) enum Own {
+ }
+ 
+ impl Memory {
++    /// Where the block is SharedCached memory of a type that is not host-coherent
++    /// (licensed-m2v-0003): makes the host's writes to bytes `start..end` of the block visible to
++    /// the device (`vkFlushMappedMemoryRanges`), or, with `invalidate`, the device's writes to them
++    /// visible to the host (`vkInvalidateMappedMemoryRanges`), widened to whole
++    /// `nonCoherentAtomSize` units inside the block: the device's pool rounds every block to its
++    /// granule, which is a multiple of the unit. Elsewhere it does nothing: the memory is coherent.
++    ///
++    /// An invalidate drops what the host wrote to the range and did not flush, and so does it to
++    /// the rest of each unit the range touches: a caller flushes each write before an invalidate
++    /// can reach it.
++    pub(crate) fn maintain(&self, core: &Core, start: u64, end: u64, invalidate: bool) -> Result<(), Error> {
++        if self.class != MemoryClass::SharedCached
++            || core.shared_cached_coherent
++            || self.mapping.is_none()
++            || self.own.is_some()
++        {
++            return Ok(());
++        }
++        let end = end.min(self.len);
++        if start >= end {
++            return Ok(());
++        }
++        let atom = core.non_coherent_atom;
++        let lo = self.base + start / atom * atom;
++        let hi = (self.base + end.div_ceil(atom) * atom).min(self.base + self.len);
++        let range = [vk::MappedMemoryRange::default()
++            .memory(self.memory)
++            .offset(lo)
++            .size(hi - lo)];
++        // SAFETY: the allocation is mapped whole from offset 0 for its life (`make_allocation`), the
++        // range lies in the block, and its ends are multiples of `nonCoherentAtomSize` or the end
++        // of the block, which is one: blocks start and end at multiples of the pool's granule.
++        let result = unsafe {
++            match invalidate {
++                true => core.device.invalidate_mapped_memory_ranges(&range),
++                false => core.device.flush_mapped_memory_ranges(&range),
++            }
++        };
++        result.map_err(Error::vulkan(match invalidate {
++            true => "vkInvalidateMappedMemoryRanges",
++            false => "vkFlushMappedMemoryRanges",
++        }))
++    }
++
+     /// The allocation the block is a range of; an image bound in the block binds at
+     /// [`base`](Self::base) plus its offset in the block.
+     pub(crate) fn device_memory(&self) -> vk::DeviceMemory {
+@@ -825,7 +886,7 @@ pub(crate) enum Loose {
+ 
+ struct State {
+     /// Per class, its allocations in the order they were made.
+-    allocations: [Vec<Allocation>; 2],
++    allocations: [Vec<Allocation>; 3],
+     /// Imported and exported blocks given back, with the imports' releases, for the block-maker
+     /// thread to free, each with its [`Wait`].
+     owned: VecDeque<((Memory, Option<Release>), Wait)>,
+@@ -837,12 +898,12 @@ struct State {
+     held: VecDeque<(Free, Wait)>,
+     /// Per class, the block-maker thread could not make the last allocation it tried. It tries
+     /// again after the class's next take or give-back.
+-    failed: [bool; 2],
++    failed: [bool; 3],
+     /// M6.3: Per-class suppression of ahead-of-need `16 MiB` reserve pre-allocation.
+-    reserve_suppressed: [bool; 2],
++    reserve_suppressed: [bool; 3],
+     /// Per class, when the block-maker thread's last free of an idle allocation of it ended, in
+     /// nanoseconds of [`host_time`](crate::host_time); 0 before one.
+-    freed_at: [u64; 2],
++    freed_at: [u64; 3],
+     /// The internals asked of the block-maker thread and not yet taken up, by [`Internal::index`]:
+     /// the zero source, the ring's first block and the staging region from the device's making,
+     /// and each later ring block a take asks for.
+@@ -858,7 +919,7 @@ struct State {
+     /// again.
+     unmapped: bool,
+     /// Per class, the idle allocations' bytes the class's gauge shows.
+-    idle_bytes: [u64; 2],
++    idle_bytes: [u64; 3],
+     /// The bytes of the consumer's blocks in the Private units, the pool's share of
+     /// [`Gauges::private_unit_used_bytes`](crate::Gauges::private_unit_used_bytes).
+     unit_take_bytes: u64,
+@@ -970,13 +1031,13 @@ impl Pool {
+         Pool {
+             policy,
+             state: Mutex::new(State {
+-                allocations: [Vec::new(), Vec::new()],
++                allocations: [Vec::new(), Vec::new(), Vec::new()],
+                 owned: VecDeque::new(),
+                 loose: VecDeque::new(),
+                 held: VecDeque::new(),
+-                failed: [false, false],
+-                reserve_suppressed: [policy.trim_reserves, policy.trim_reserves],
+-                freed_at: [0, 0],
++                failed: [false; 3],
++                reserve_suppressed: [policy.trim_reserves; 3],
++                freed_at: [0; 3],
+                 // The device's fixed-size internals: the block-maker thread's first work.
+                 asked,
+                 making: None,
+@@ -985,7 +1046,7 @@ impl Pool {
+                 next_allocation: 1,
+                 mapped: HashSet::new(),
+                 unmapped: false,
+-                idle_bytes: [0, 0],
++                idle_bytes: [0; 3],
+                 unit_take_bytes: 0,
+                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                 returned: HashSet::new(),
+@@ -1182,6 +1243,8 @@ impl Pool {
+         site: Site,
+     ) -> Result<Memory, Error> {
+         let started = crate::host_time();
++        // A SharedCached take is a Shared take where the two share a type (licensed-m2v-0003).
++        let class = core.pool_class(class);
+         let (len, align) = self.shape(len, max)?;
+         let index = class.index();
+         let mut state = self.lock();
+@@ -1209,7 +1272,7 @@ impl Pool {
+                 (self.counters).reused_idle(crate::host_time().saturating_sub(since));
+             }
+             if long {
+-                (self.counters).long_reuse(class == MemoryClass::Shared);
++                (self.counters).long_reuse(class.host_visible());
+             }
+             self.counters.carved();
+             state.maybe_rearm_reserve(
+@@ -1341,16 +1404,20 @@ impl Pool {
+             self.counters.fall_by(class.idle_gauge(), was - idle);
+         }
+         state.idle_bytes[index] = idle;
+-        let (weighed, reserve) = state.aging(class);
+-        let oldest = weighed.first().map_or(0, |&(since, _)| since);
+-        let shared = class == MemoryClass::Shared;
+-        (self.counters).idle_since(shared, oldest);
+-        (self.counters).reserve_bytes(shared, reserve);
+-        let reused: u64 = (state.allocations[index].iter())
+-            .filter(|allocation| allocation.reused)
+-            .map(|allocation| allocation.len)
+-            .sum();
+-        (self.counters).long_reused_bytes(shared, reused);
++        // SharedCached allocations count in the Shared idle gauge above, and set none of the
++        // gauges Shared's alone set here (licensed-m2v-0003).
++        if class != MemoryClass::SharedCached {
++            let (weighed, reserve) = state.aging(class);
++            let oldest = weighed.first().map_or(0, |&(since, _)| since);
++            let shared = class == MemoryClass::Shared;
++            (self.counters).idle_since(shared, oldest);
++            (self.counters).reserve_bytes(shared, reserve);
++            let reused: u64 = (state.allocations[index].iter())
++                .filter(|allocation| allocation.reused)
++                .map(|allocation| allocation.len)
++                .sum();
++            (self.counters).long_reused_bytes(shared, reused);
++        }
+         // The consumer's Private allocations: those holding a block it took, which no texture
+         // block shares.
+         if class == MemoryClass::Private {
+@@ -1782,7 +1849,8 @@ fn ahead(core: &Core, class: MemoryClass) -> Option<Allocation> {
+ pub(crate) fn stock(core: &Core) {
+     // Made ahead of need, as the block-maker thread's are: counted with them.
+     make_ahead_here(Some(Arc::clone(&core.submit_calls)));
+-    for class in MemoryClass::ALL {
++    // SharedCached has none made ahead of need (licensed-m2v-0003).
++    for class in MemoryClass::AHEAD {
+         let made = ahead(core, class);
+         let mut state = core.pool.lock();
+         match made {
+@@ -1872,7 +1940,7 @@ pub(crate) fn run(core: Arc<Core>) {
+             state = pool.lock();
+             continue;
+         }
+-        let wanted = (MemoryClass::ALL.into_iter()).find(|&class| {
++        let wanted = (MemoryClass::AHEAD.into_iter()).find(|&class| {
+             !state.failed[class.index()]
+                 && !state.reserve_suppressed[class.index()]
+                 && !state.whole(class)
+@@ -2060,7 +2128,7 @@ pub(crate) unsafe fn allocate_spilling(
+             )
+         },
+     };
+-    if class == MemoryClass::Shared {
++    if class.host_visible() {
+         return result.map(|memory| (memory, false));
+     }
+     for index in (0..u32::BITS).filter(|&index| index != first && bits & (1 << index) != 0) {
+@@ -2213,7 +2281,7 @@ fn make_allocation(
+     core.counters.count(Metric::BlocksMade);
+     core.counters.allocated(len);
+     if freed_at != 0 && remade(freed_at, crate::host_time()) {
+-        (core.counters).remade_after_free(class == MemoryClass::Shared);
++        (core.counters).remade_after_free(class.host_visible());
+     }
+     core.counters.rise_by(class.allocation_gauge(), len);
+     if spilled {
+@@ -2237,7 +2305,7 @@ fn make_allocation(
+         len,
+         RangeKind::Allocation(id, class),
+     );
+-    if class == MemoryClass::Shared {
++    if class.host_visible() {
+         // SAFETY: the memory type is host-visible, and the memory is not mapped.
+         let mapped = unsafe {
+             device.map_memory(
+@@ -2973,7 +3041,7 @@ fn free_allocation(core: &Core, allocation: Allocation) {
+ /// consumer's unmap of it where it is mapped.
+ pub(crate) fn free_all(core: &mut Core) {
+     let mut allocations = Vec::new();
+-    let mut idle = [0; 2];
++    let mut idle = [0; 3];
+     // The GPU completed everything submitted: no wait holds. What was held goes first, as its
+     // memory and places come back here.
+     let held: Vec<Free> = {
+@@ -3009,7 +3077,7 @@ pub(crate) fn free_all(core: &mut Core) {
+         state.unit_take_bytes = 0;
+     }
+     for class in MemoryClass::ALL {
+-        let shared = class == MemoryClass::Shared;
++        let shared = class.host_visible();
+         core.counters
+             .fall_by(class.idle_gauge(), idle[class.index()]);
+         // The blocks still taken (the texture set's empty block kept for its next place among
+@@ -3053,7 +3121,7 @@ impl Core {
+         if state.stop {
+             return 0;
+         }
+-        state.reserve_suppressed = [true, true];
++        state.reserve_suppressed = [true; 3];
+         let mut marked = 0usize;
+         for class in MemoryClass::ALL {
+             for allocation in &mut state.allocations[class.index()] {
+@@ -3158,7 +3226,7 @@ mod m6_wired_memory_tests {
+         };
+         let pool = Pool::new(None, Counters::new(), 4096, 256, policy);
+         let mut state = pool.lock();
+-        assert_eq!(state.reserve_suppressed, [true, true]);
++        assert_eq!(state.reserve_suppressed, [true; 3]);
+ 
+         // Quiet daemon: 64 KiB placed in 4 MiB unit -> 3.94 MiB free >= 1 MiB -> stays suppressed!
+         state.allocations[MemoryClass::Private.index()].push(fake_alloc(
+@@ -3249,7 +3317,7 @@ mod m6_wired_memory_tests {
+             200,
+         ));
+         // Emulate Core::release_kept_memory marking logic under Pool::state
+-        state.reserve_suppressed = [true, true];
++        state.reserve_suppressed = [true; 3];
+         let mut marked = 0usize;
+         for alloc in &mut state.allocations[MemoryClass::Private.index()] {
+             if alloc.live == 0 && !alloc.retiring {
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index 07c3204..8a05721 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -2335,3 +2335,45 @@ fn nonpresenting_keeps_all_rendering_requirements_without_surface_or_swapchain()
+     device.features.vulkan12.buffer_device_address = vk::FALSE;
+     assert!(decide_for(&device, false).is_err());
+ }
++
++/// licensed-m2v-0003: SharedCached storage takes the first host-cached type that is also coherent,
++/// else the first host-cached one, else the Shared type; the report names each type and the choice.
++#[test]
++fn shared_cached_memory_prefers_a_coherent_cached_type_and_falls_back_to_shared() {
++    use crate::floor::{choose_shared_cached, memory_report};
++    let host_coherent =
++        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
++    let host_cached = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_CACHED;
++    // Arm Mali-G925: host memory is coherent or cached, never both.
++    let mali = memory(&[
++        DEVICE_LOCAL | host_coherent,
++        DEVICE_LOCAL | host_cached,
++        DEVICE_LOCAL | vk::MemoryPropertyFlags::PROTECTED,
++        DEVICE_LOCAL | vk::MemoryPropertyFlags::LAZILY_ALLOCATED,
++    ]);
++    assert_eq!(choose_shared_cached(&mali, u32::MAX, 0), 1);
++    // Buffers that cannot use the cached type stay in the Shared type.
++    assert_eq!(choose_shared_cached(&mali, !(1 << 1), 0), 0);
++    // A cached and coherent type is preferred where both kinds exist, as on a desktop GPU.
++    let desktop = memory(&[DEVICE_LOCAL, host_cached, SHARED_MEMORY, RING_MEMORY]);
++    assert_eq!(choose_shared_cached(&desktop, u32::MAX, 2), 2);
++    // No host-cached type: the Shared type.
++    let uncached = memory(&[DEVICE_LOCAL, host_coherent, RING_MEMORY]);
++    assert_eq!(choose_shared_cached(&uncached, u32::MAX, 1), 1);
++    let types = MemoryTypes {
++        private: 0,
++        shared: 0,
++        ring: 0,
++    };
++    let report = memory_report(&mali, &types, 1, 64);
++    assert!(report.starts_with(
++        "memory types: type 0 = DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT heap 0 (0 MiB); \
++         type 1 = DEVICE_LOCAL|HOST_VISIBLE|HOST_CACHED heap 0 (0 MiB);"
++    ));
++    assert!(report.contains("type 2 = DEVICE_LOCAL|PROTECTED heap 0"));
++    assert!(report.contains(
++        "SharedCached type 1 (not coherent: flushed and invalidated by range), the ring type 0; \
++         nonCoherentAtomSize 64"
++    ));
++    assert!(memory_report(&mali, &types, 0, 64).contains("SharedCached takes are Shared takes"));
++}
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index d1a7177..cbcccf4 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -5495,6 +5495,16 @@ impl Texture {
+             return Ok(());
+         };
+         if let Some((host, place)) = inner.named_host(region, level, slice)? {
++            // In SharedCached memory that is not host-coherent the GPU's writes reach the host
++            // first (licensed-m2v-0003).
++            if let Some(buffer) = inner.over() {
++                let [x, y, _] = region.origin.map(u64::from);
++                let [width, height, _] = region.size.map(u64::from);
++                let texel = u64::from(copy.unit.bytes);
++                let start = place.offset + y * place.bytes_per_row + x * texel;
++                let span = (height - 1) * place.bytes_per_row + width * texel;
++                buffer.maintain_host(start, start + span, true)?;
++            }
+             let runs = copy.runs_to(place.bytes_per_row, place.bytes_per_image);
+             // SAFETY: `copy` checked that each row lies in `bytes`, and the texture's creation
+             // that each row of its place lies in the named buffer.
+@@ -6684,7 +6694,7 @@ impl Buffer {
+         d.storage_mode = match self.held() {
+             (_, Some(_)) => StorageMode::Managed,
+             (block, None) => match block.memory.class {
+-                MemoryClass::Shared => StorageMode::Shared,
++                MemoryClass::Shared | MemoryClass::SharedCached => StorageMode::Shared,
+                 MemoryClass::Private => StorageMode::Private,
+             },
+         };
+diff --git a/crates/metal2vulkan-validation/src/replay/new_runtime/places.rs b/crates/metal2vulkan-validation/src/replay/new_runtime/places.rs
+index 8383e21..27c47f0 100644
+--- a/crates/metal2vulkan-validation/src/replay/new_runtime/places.rs
++++ b/crates/metal2vulkan-validation/src/replay/new_runtime/places.rs
+@@ -65,11 +65,11 @@ pub(super) struct Places {
+     slack: (u64, u64),
+ }
+ 
+-/// `class`'s index in a pair of per-class values: Private, then Shared.
++/// `class`'s index in a pair of per-class values: Private, then Shared (SharedCached with it).
+ pub(super) fn class_index(class: rt::MemoryClass) -> usize {
+     match class {
+         rt::MemoryClass::Private => 0,
+-        rt::MemoryClass::Shared => 1,
++        rt::MemoryClass::Shared | rt::MemoryClass::SharedCached => 1,
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index be3a1e3..92d15f7 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -5901,8 +5901,11 @@ method	metal2vulkan-runtime::BlockId::get	pub fn get(self) -> u32
+ method	metal2vulkan-runtime::Buffer::block	pub fn block(&self) -> BlockId
+ method	metal2vulkan-runtime::Buffer::contents	pub fn contents(&self) -> Option<NonNull<u8>>
+ method	metal2vulkan-runtime::Buffer::did_modify_range	pub fn did_modify_range(&self, start: u64, length: u64) -> Result<(), Error>
++method	metal2vulkan-runtime::Buffer::flush_range	pub fn flush_range(&self, start: u64, length: u64) -> Result<(), Error>
+ method	metal2vulkan-runtime::Buffer::gpu_address	pub fn gpu_address(&self) -> u64
++method	metal2vulkan-runtime::Buffer::invalidate_range	pub fn invalidate_range(&self, start: u64, length: u64) -> Result<(), Error>
+ method	metal2vulkan-runtime::Buffer::length	pub fn length(&self) -> u64
++method	metal2vulkan-runtime::Buffer::memory_class	pub fn memory_class(&self) -> MemoryClass
+ method	metal2vulkan-runtime::Buffer::new_texture	pub fn new_texture(&self, descriptor: &TextureDescriptor, index: Option<u32>, offset: u64, bytes_per_row: u64) -> Result<Texture, Error>
+ method	metal2vulkan-runtime::Buffer::offset	pub fn offset(&self) -> u64
+ method	metal2vulkan-runtime::Buffer::set_surface_seed_source	pub unsafe fn set_surface_seed_source(&self, seed_fn: unsafe extern "C" fn(*const std::ffi::c_void) -> u32, context: *const std::ffi::c_void)
+@@ -6006,6 +6009,7 @@ method	metal2vulkan-runtime::Device::import_dma_bufs	#[cfg(unix)] pub fn import_
+ method	metal2vulkan-runtime::Device::import_host_memory	pub unsafe fn import_host_memory(&self, pointer: NonNull<u8>, len: u64, release: Option<Box<dyn FnOnce() + Send>>) -> Result<(Block, u32), Error>
+ method	metal2vulkan-runtime::Device::loss	pub fn loss(&self) -> Option<DeviceLoss>
+ method	metal2vulkan-runtime::Device::max_threadgroup_memory_length	pub fn max_threadgroup_memory_length(&self) -> u32
++method	metal2vulkan-runtime::Device::memory_report	pub fn memory_report(&self) -> &str
+ method	metal2vulkan-runtime::Device::memory_types	pub fn memory_types(&self) -> floor::MemoryTypes
+ method	metal2vulkan-runtime::Device::minimum_linear_texture_alignment	pub fn minimum_linear_texture_alignment(&self, pixel_format: PixelFormat) -> Result<u64, Error>
+ method	metal2vulkan-runtime::Device::minimum_texture_buffer_alignment	pub fn minimum_texture_buffer_alignment(&self, pixel_format: PixelFormat) -> Result<u64, Error>
+@@ -6036,6 +6040,7 @@ method	metal2vulkan-runtime::Device::record_stage_breach	pub fn record_stage_bre
+ method	metal2vulkan-runtime::Device::release_block	pub fn release_block(&self, block: Block) -> Result<(), Error>
+ method	metal2vulkan-runtime::Device::release_kept_memory	pub fn release_kept_memory(&self) -> usize
+ method	metal2vulkan-runtime::Device::report_loss	pub fn report_loss(&self, loss: DeviceLoss)
++method	metal2vulkan-runtime::Device::shared_cached_coherent	pub fn shared_cached_coherent(&self) -> bool
+ method	metal2vulkan-runtime::Device::supports_function_pointers	pub fn supports_function_pointers(&self) -> bool
+ method	metal2vulkan-runtime::Device::supports_texture_sample_count	pub fn supports_texture_sample_count(&self, count: u32) -> bool
+ method	metal2vulkan-runtime::Device::take_block	pub fn take_block(&self, class: MemoryClass, len: u64) -> Result<Block, Error>
+@@ -6091,6 +6096,7 @@ method	metal2vulkan-runtime::LinkedFunction::with_precompiled	pub fn with_precom
+ method	metal2vulkan-runtime::LinkedFunction::with_specialized	pub fn with_specialized(mut self, specialized: bool) -> LinkedFunction
+ method	metal2vulkan-runtime::LinkedFunction::with_specialized_name	pub fn with_specialized_name(mut self, name: impl Into<String>) -> LinkedFunction
+ method	metal2vulkan-runtime::MemoryClass::block_len	pub const fn block_len(self) -> u64
++method	metal2vulkan-runtime::MemoryClass::host_visible	pub const fn host_visible(self) -> bool
+ method	metal2vulkan-runtime::PhysicalDevice::check	pub fn check(&self) -> Result<floor::Capabilities, floor::BelowFloor>
+ method	metal2vulkan-runtime::PhysicalDevice::raw	pub fn raw(&self) -> vk::PhysicalDevice
+ method	metal2vulkan-runtime::PixelFormatInfo::describes_a_format	pub fn describes_a_format(&self) -> bool
+@@ -8500,6 +8506,7 @@ variant	metal2vulkan-runtime::LoadAction::DontCare	DontCare
+ variant	metal2vulkan-runtime::LoadAction::Load	Load
+ variant	metal2vulkan-runtime::MemoryClass::Private	Private
+ variant	metal2vulkan-runtime::MemoryClass::Shared	Shared
++variant	metal2vulkan-runtime::MemoryClass::SharedCached	SharedCached
+ variant	metal2vulkan-runtime::MultisampleDepthResolveFilter::Max	Max
+ variant	metal2vulkan-runtime::MultisampleDepthResolveFilter::Min	Min
+ variant	metal2vulkan-runtime::MultisampleDepthResolveFilter::Sample0	Sample0

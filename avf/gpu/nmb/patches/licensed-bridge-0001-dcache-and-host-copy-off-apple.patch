@@ -1,0 +1,110 @@
+SPDX-License-Identifier: MIT
+NativeMetal bridge: a sys_dcache_flush and a host copy of its own off Apple (applies to AdrenoMetal bfb49d4).
+1. The self-test's import step cleans and invalidates the CPU's data cache through libSystem's sys_dcache_flush, an
+extern only Apple's systems resolve, so in an Android cdylib it would be an undefined symbol and dlopen of libnmb.so
+would fail. The extern stays on Apple targets; elsewhere on aarch64 the bridge issues DC CIVAC per CTR_EL0 DminLine line
+over the range, then DSB ISH (Linux and Android let user space issue and read both); on other architectures it is a
+no-op.
+2. NativeMetalHostMapping.rs's copy_readable, which copies caller-owned bytes into a new buffer without faulting on a hole
+(nmb_buffer_new with a non-null bytes pointer goes through Buffer::allocate_from_host and it), was implemented only with
+mach_vm_read_overwrite; elsewhere it always failed with "checked host copies require the Darwin VM API", so every buffer
+created with initial contents would have failed on Android. On Linux and Android it now reads the bytes through process_vm_readv of this
+process's own pages, looping on short reads, which answers an unreadable page with an error (EFAULT) rather than a
+fault, as the Darwin call does; the error text gives how many bytes were copied. The selftest does not use this path,
+but the remote stub of later phases will, since the guest's buffers arrive as copies. HostMapping::alias, the no-copy
+import, stays Darwin-only (it needs mach_vm_remap); see licensed-bridge-0002.
+Nothing else in bfb49d4 needs a port: mach_vm_region_recurse and the other Darwin calls are behind
+cfg(target_vendor = "apple"), the Vulkan loader is whatever path the caller passes (libvulkan.so on Android), and the
+Turnip hook setters (nmb_device_set_phase1_turnip_hooks, nmb_device_set_turnip_store_dontcare_hook,
+nmb_device_set_turnip_surface_gen_hook) only store function pointers the caller gives (Turnip's); the app must not forward them on Mali.
+
+diff --git a/bridge/NativeMetalBridge.rs b/bridge/NativeMetalBridge.rs
+index 748f8c8..fb96091 100644
+--- a/bridge/NativeMetalBridge.rs
++++ b/bridge/NativeMetalBridge.rs
+@@ -77,11 +77,36 @@ use std::time::Duration;
+ /// The runtime's own example library (validation/fixtures/public/examples/runtime_examples.ll), assembled to AIR at build time.
+ static FIXTURE_AIR: &[u8] = include_bytes!(env!("NMB_FIXTURE_AIR"));
+ 
++#[cfg(target_vendor = "apple")]
+ unsafe extern "C" {
+     /// libkern (libSystem): clean and invalidate the data cache over a range, from user space.
+     fn sys_dcache_flush(start: *mut c_void, len: usize);
+ }
+ 
++/// `sys_dcache_flush` off Apple's systems (Android, Linux), which have no libSystem: the same clean and invalidate to the point
++/// of coherency, one `DC CIVAC` per data cache line over the range, then `DSB ISH`. Linux lets user space issue it and read
++/// `CTR_EL0` (SCTLR_EL1.UCI and UCT), whose DminLine gives the smallest data cache line.
++#[cfg(all(not(target_vendor = "apple"), target_arch = "aarch64"))]
++unsafe fn sys_dcache_flush(start: *mut c_void, len: usize) {
++    let ctr: u64;
++    // SAFETY: reads a register user space may read.
++    unsafe { core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags)) };
++    let line = 4usize << ((ctr >> 16) & 0xf);
++    let end = (start as usize).saturating_add(len);
++    let mut at = (start as usize) & !(line - 1);
++    while at < end {
++        // SAFETY: the caller's range is mapped; cleaning and invalidating a line changes no byte the program sees.
++        unsafe { core::arch::asm!("dc civac, {}", in(reg) at, options(nostack, preserves_flags)) };
++        at += line;
++    }
++    // SAFETY: a barrier.
++    unsafe { core::arch::asm!("dsb ish", options(nostack, preserves_flags)) };
++}
++
++/// Elsewhere (an x86-64 host build for checks): caches are coherent with devices; nothing to do.
++#[cfg(all(not(target_vendor = "apple"), not(target_arch = "aarch64")))]
++unsafe fn sys_dcache_flush(_start: *mut c_void, _len: usize) {}
++
+ /// Result of nmb_selftest; mirrors NativeMetalBridge.h.
+ #[repr(C)]
+ pub struct NmbSelftest {
+diff --git a/bridge/NativeMetalHostMapping.rs b/bridge/NativeMetalHostMapping.rs
+index 4a418b2..2f59a03 100644
+--- a/bridge/NativeMetalHostMapping.rs
++++ b/bridge/NativeMetalHostMapping.rs
+@@ -370,7 +370,43 @@ pub unsafe fn copy_readable(
+     }
+     Ok(())
+ }
+-#[cfg(not(target_vendor = "apple"))]
++/// Copy caller-owned bytes through the kernel on Linux and Android: `process_vm_readv` of this process's own pages, which
++/// answers a hole or an unreadable page with an error rather than a fault, as `mach_vm_read_overwrite` does on Darwin.
++#[cfg(any(target_os = "linux", target_os = "android"))]
++pub unsafe fn copy_readable(
++    source: *const u8,
++    destination: NonNull<u8>,
++    length: u64,
++) -> Result<(), String> {
++    if length == 0 {
++        return Ok(());
++    }
++    let length = usize::try_from(length).map_err(|_| "host copy length overflow")?;
++    if source.is_null() || (source as usize).checked_add(length).is_none() {
++        return Err("host copy source range overflows".into());
++    }
++    let mut done = 0usize;
++    while done < length {
++        let local = libc::iovec {
++            iov_base: destination.as_ptr().wrapping_add(done).cast(),
++            iov_len: length - done,
++        };
++        let remote = libc::iovec {
++            iov_base: source.wrapping_add(done) as *mut libc::c_void,
++            iov_len: length - done,
++        };
++        // SAFETY: the local vector names the caller's destination, which holds `length` bytes; the remote one is read through
++        // the kernel, which answers an unreadable page with an error.
++        let read = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
++        if read <= 0 {
++            let error = std::io::Error::last_os_error();
++            return Err(format!("host bytes unavailable: {error}, copied {done}/{length}"));
++        }
++        done += read as usize;
++    }
++    Ok(())
++}
++#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+ pub unsafe fn copy_readable(
+     _source: *const u8,
+     _destination: NonNull<u8>,

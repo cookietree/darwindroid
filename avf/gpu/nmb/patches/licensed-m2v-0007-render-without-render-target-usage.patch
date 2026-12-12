@@ -1,0 +1,240 @@
+SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+metal2vulkan runtime: a render pass renders into a colour texture made without RenderTarget usage where its image has the
+attachment usage, as Apple's driver renders into one with Metal's validation off (applies to metal2vulkan 87a869f
+after AdrenoMetal bfb49d4's bridge/patches 0001-0014 and 0096 and licensed-m2v-0001-0006). On the tablet (gp50) Maps
+(macOS 27.2) had two passes refused at nmb_render_encoder_new with Refused(AttachmentUsage { pixel_format: BGRA8UnormSRGB })
+and the 41 commands of those passes lost as "no such encoder". The usage reaches the runtime as the app gave it (the
+frontend's textureDescriptor, nmb-remote and ddgpu.c copy MTLTextureDescriptor.usage unchanged, the bridge reads it with
+raw::<TextureUsage>, and a view takes its parent's descriptor), so the app itself renders into a texture whose usage lacks
+RenderTarget.
+- texture.rs (TextureObject::attachment): the refusal stands only where the image has no attachment usage. Plan::resolves
+  already gives every one-sample colour texture (2D, 2D array, cube, cube array) of a format whose features hold the
+  attachment the COLOR_ATTACHMENT usage so that a pass resolves into it, Plan::linear_resolves gives it to a texture in
+  place over a buffer where the linear image takes it, and a view of another format takes the image's usage its format
+  holds (views_usage). attachment_view already makes the view from that usage (resolve_attachment calls it the same way).
+  No image changes: no new usage, no memory, and the compression an image has is the one it had.
+  A depth or stencil texture, a multisampled one, and a colour one whose image has no attachment usage are refused as
+  before (Refusal::AttachmentUsage, basis still metal-documented).
+- error.rs, README.md: the refusal's documentation says so.
+- Tests: tests/pass.rs every_device_renders_into_colour_textures_made_without_render_target_usage (new, under m2v_gpu or
+  m2v_cpu_icd): a shader-read RGBA8Unorm texture takes a clear pass and holds it; a BGRA8Unorm_sRGB view of a shader-read
+  BGRA8Unorm texture with PixelFormatView usage takes a clear, which the parent holds sRGB-encoded. In
+  every_device_refuses_what_a_pass_does_not_build the AttachmentUsage case is now a shader-read Depth32Float depth
+  attachment (the shader-read RGBA8Unorm colour attachment renders).
+Checked on macOS with the scratch tree: cargo build -p metal2vulkan-runtime; cargo test -p metal2vulkan-runtime --lib
+227 passed and the same 6 failed with and without this patch (floor and arrays records of the pinned tree); the on-device
+tests compile under --cfg m2v_gpu but did not run (MoltenVK is below the runtime's floor: nullDescriptor, logicOp, set 1's
+layout). cargo check --locked for aarch64-linux-android and aarch64-apple-darwin.
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index eccc5a5..58c4dbe 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -4245,7 +4245,9 @@ cache is answered compile-required on both.
+   attachments render at home has one barrier, its end's, one pass in `Metrics::passes`, and
+   copies nothing.
+ - Refused, as Metal's validation stops them: an attachment's texture made without
+-  `RenderTarget` usage (`Refusal::AttachmentUsage`), a level or slice past its texture's
++  `RenderTarget` usage whose image has no attachment usage (`Refusal::AttachmentUsage`: a depth
++  or stencil texture, or a colour one whose image the device does not render; a one-sample colour
++  texture takes the usage for resolves, and renders, as Apple's driver renders into it), a level or slice past its texture's
+   (`Refusal::AttachmentPlace`), a color attachment of a depth or stencil format, a depth
+   attachment of a format without depth or a stencil attachment of a format without stencil
+   (`Refusal::AttachmentFormat`). A refused descriptor
+diff --git a/crates/metal2vulkan-runtime/src/error.rs b/crates/metal2vulkan-runtime/src/error.rs
+index d875de2..15fc148 100644
+--- a/crates/metal2vulkan-runtime/src/error.rs
++++ b/crates/metal2vulkan-runtime/src/error.rs
+@@ -932,7 +932,10 @@ pub enum Refusal {
+     },
+     /// A render pass attachment
+     /// ([`CommandBuffer::render_command_encoder`](crate::CommandBuffer::render_command_encoder))
+-    /// whose texture was made without `RenderTarget` usage.
++    /// whose texture was made without `RenderTarget` usage and whose image has no attachment
++    /// usage: a colour texture whose image has it (a one-sample colour texture of a format the
++    /// device renders, which takes it for resolves) renders, as Apple's driver renders into one
++    /// where Metal's validation is off.
+     ///
+     /// Basis: metal-documented (a texture a render pass renders into needs
+     /// `MTLTextureUsageRenderTarget`; Metal's validation stops the descriptor).
+diff --git a/crates/metal2vulkan-runtime/src/tests/pass.rs b/crates/metal2vulkan-runtime/src/tests/pass.rs
+index 94375e8..81b34f6 100644
+--- a/crates/metal2vulkan-runtime/src/tests/pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/pass.rs
+@@ -19,7 +19,10 @@
+ //!   level; a pass clears one slice of a 2D array, the other slices kept. A pass alone is one
+ //!   submission, three barriers (its two and the segment's end) and one pass, and copies no byte
+ //!   of the runtime's own. Each attachment's view is made once and kept with its texture, then
+-//!   freed with it. What Metal refuses is refused (a depth attachment of a colour format among
++//!   freed with it. A colour texture made without `RenderTarget` usage renders where its image has
++//!   the attachment usage its resolves gave it (a shader-read texture, and an sRGB view of one), as
++//!   Apple's driver renders into one; a depth texture made so is refused. What Metal refuses is
++//!   refused (a depth attachment of a colour format among
+ //!   it), what a pass does not build is a gap (a depth and a stencil attachment of two textures,
+ //!   and a clear depth past `[0, 1]` or NaN, among them), and either leaves the command buffer
+ //!   open for another encoder.
+@@ -704,6 +707,87 @@ mod on_device {
+         });
+     }
+ 
++    /// A colour texture made without `RenderTarget` usage renders, as Apple's driver renders into
++    /// one where Metal's validation is off (macOS 27.2 Maps renders into a `BGRA8Unorm_sRGB`
++    /// texture made so): its image has the attachment usage its resolves gave it
++    /// (`Plan::resolves`). A shader-read `RGBA8Unorm` texture takes a clear and keeps it; a
++    /// `BGRA8Unorm_sRGB` view of a shader-read `BGRA8Unorm` texture with `PixelFormatView` usage
++    /// takes a clear, which its parent's texels hold sRGB-encoded.
++    #[test]
++    fn every_device_renders_into_colour_textures_made_without_render_target_usage() {
++        each_device("render_without_render_target", |name, _, device| {
++            device
++                .grant_indices(IndexClass::Texture, 4096, 4)
++                .expect("a grant");
++            let sampled = texture(
++                &device,
++                TextureType::Type2D,
++                PixelFormat::RGBA8Unorm,
++                [4, 4],
++                1,
++                TextureUsage::SHADER_READ,
++                Some(4096),
++            );
++            let parent = texture(
++                &device,
++                TextureType::Type2D,
++                PixelFormat::BGRA8Unorm,
++                [4, 4],
++                1,
++                TextureUsage::SHADER_READ | TextureUsage::PIXEL_FORMAT_VIEW,
++                Some(4097),
++            );
++            let srgb = parent
++                .new_texture_view(
++                    PixelFormat::BGRA8UnormSRGB,
++                    TextureType::Type2D,
++                    0..1,
++                    0..1,
++                    Some(4098),
++                )
++                .unwrap_or_else(|error| panic!("{name}: an sRGB view: {error}"));
++            write(&sampled, 0, 0, 4, 1);
++            write(&parent, 0, 0, 4, 2);
++            let queue = device.new_command_queue(4).expect("a queue");
++            let command_buffer = queue.command_buffer().expect("a command buffer");
++            for (target, clear) in [
++                (&sampled, ClearColor::new(0.2, 0.6, 0.0, 1.0)),
++                (&srgb, ClearColor::new(0.5, 0.25, 1.0, 1.0)),
++            ] {
++                let mut d = RenderPassDescriptor::default();
++                let c = &mut d.color_attachments[0];
++                c.texture = Some(target.clone());
++                c.load_action = LoadAction::Clear;
++                c.store_action = StoreAction::Store;
++                c.clear_color = clear;
++                command_buffer
++                    .render_command_encoder(&d)
++                    .unwrap_or_else(|error| {
++                        panic!("{name}: {:?}: {error}", target.descriptor().pixel_format)
++                    })
++                    .end_encoding();
++            }
++            run(name, &command_buffer);
++            assert_eq!(
++                read(&sampled, 0, 0, 4),
++                filled(&[51, 153, 0, 255], 16),
++                "{name}: the shader-read texture cleared"
++            );
++            // sRGB of 1.0, 0.25 and 0.5 in BGRA order: 255, 137, 188 (a device may round one off).
++            for texel in read(&parent, 0, 0, 4).chunks(4) {
++                let near = |got: u8, want: u8| got.abs_diff(want) <= 1;
++                assert!(
++                    near(texel[0], 255)
++                        && near(texel[1], 137)
++                        && near(texel[2], 188)
++                        && texel[3] == 255,
++                    "{name}: the sRGB view's clear, encoded: {texel:?}"
++                );
++            }
++            drop((srgb, parent, sampled));
++        });
++    }
++
+     /// What Metal refuses is refused, what a pass does not build is a gap, and either leaves the
+     /// command buffer open.
+     #[test]
+@@ -721,10 +805,12 @@ mod on_device {
+                 TextureUsage::RENDER_TARGET,
+                 Some(4097),
+             );
++            // A depth texture made without `RenderTarget` usage has no attachment usage: a colour
++            // one renders (`every_device_renders_into_colour_textures_made_without_render_target_usage`).
+             let sampled = texture(
+                 &device,
+                 TextureType::Type2D,
+-                PixelFormat::RGBA8Unorm,
++                PixelFormat::Depth32Float,
+                 [4, 4],
+                 1,
+                 TextureUsage::SHADER_READ,
+@@ -772,9 +858,13 @@ mod on_device {
+             stencil_of_color.stencil_attachment.texture = Some(colors.clone());
+             let cases = [
+                 (
+-                    color(&sampled, 0),
++                    {
++                        let mut d = RenderPassDescriptor::default();
++                        d.depth_attachment.texture = Some(sampled.clone());
++                        d
++                    },
+                     Error::Refused(Refusal::AttachmentUsage {
+-                        pixel_format: PixelFormat::RGBA8Unorm,
++                        pixel_format: PixelFormat::Depth32Float,
+                     }),
+                 ),
+                 (
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 67d25be..0d54f38 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -5813,7 +5813,18 @@ pub(crate) trait TextureObject {
+     /// 2D-array compatibility gives (`Plan::flags`); `plane` is read of no other type, as Metal
+     /// ignores it.
+     ///
+-    /// Err: [`Refusal::AttachmentUsage`] for a texture made without `RenderTarget` usage;
++    /// A texture made without `RenderTarget` usage renders where its image has the attachment
++    /// usage anyway: a one-sample colour texture of a type a pass renders, whose format's features
++    /// hold the attachment, takes it so that a pass resolves into it (`Plan::resolves`, and
++    /// `Plan::linear_resolves` over a buffer), and a view of another format takes the image's
++    /// usage where its format holds it. Metal's validation stops such a pass, but Apple's driver
++    /// without it renders into the texture, and apps do (macOS 27.2 Maps renders into a
++    /// `BGRA8Unorm_sRGB` texture made so); the image already pays for the usage, so the pass
++    /// costs nothing more.
++    ///
++    /// Err: [`Refusal::AttachmentUsage`] for a texture made without `RenderTarget` usage whose
++    /// image has no attachment usage (a depth or stencil texture, a multisampled one, a 3D one, one
++    /// whose format the device does not render, a texture in place whose linear image takes none);
+     /// [`Gap::RenderPass`] of [`RenderPassKind::TextureType`] for one but a 2D texture, a 2D
+     /// array, a cube, a cube array, a 2D multisample texture or array, or a 3D texture where the
+     /// attachment takes a depth plane and the pass renders one layer;
+@@ -5827,8 +5838,20 @@ pub(crate) trait TextureObject {
+         plane: Option<u32>,
+         layers: u32,
+     ) -> Result<Attachment, Error> {
+-        let d = &self.object().descriptor;
+-        if !d.usage.is_empty() && !d.usage.contains(TextureUsage::RENDER_TARGET) {
++        let object = self.object();
++        let d = &object.descriptor;
++        let renders =
++            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
++        // Where the texture views another format, its views' usage is what that format's
++        // features hold of the image's (`views_usage`); `attachment_view` reads the same.
++        let attaches = |image: &Arc<Image>| match object.views_usage {
++            Some(usage) => usage.intersects(renders),
++            None => image.usage.intersects(renders),
++        };
++        if !d.usage.is_empty()
++            && !d.usage.contains(TextureUsage::RENDER_TARGET)
++            && !object.image_of().is_some_and(attaches)
++        {
+             return Err(Error::Refused(Refusal::AttachmentUsage {
+                 pixel_format: d.pixel_format,
+             }));

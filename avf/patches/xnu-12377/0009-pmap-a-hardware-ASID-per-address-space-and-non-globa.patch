@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: avf <avf@localhost>
+Date: Tue, 8 Dec 2026 18:00:00 +0900
+Subject: [PATCH] pmap: a hardware ASID per address space and non-global shared
+ region mappings (Android AVF, GenieZone vCPU migration)
+
+Processes across the guest died at random: stack guard failures right after a blocking system call, EXC_ARM_PAC_FAIL on
+AUTDA/AUTDB of data that was not signed for that process, objc_msgSend on class caches that point at heap the process does not
+map, libmalloc and libdispatch metadata corruption. akd and BackgroundShortcutRunner died 170 ms apart, both in libmalloc's
+metadata at the same address, 0x1007e0f88 (avf/docs/reports/stack-guard-crashes.md). A process read, and wrote, another live
+process's pages at the same virtual address.
+
+The board has no HAS_16BIT_ASID, so the pmap gives its 2048 address spaces 255 hardware ASIDs: pmaps that share one are told
+apart per CPU by cpu_sw_asids, and pmap_switch flushes a hardware ASID with a core-local TLBI (aside1, dsb nsh) when the CPU last
+ran another pmap under it. The shared region's mappings are global, and switching to another shared region flushes them with a
+core-local TLBI too. Both assume a CPU's TLB holds only what that CPU loaded. Under GenieZone a vCPU is a host thread that moves
+between physical cores and the hypervisor leaves the entries it made on the core it left (the reason for edk2 patch 0002, whose
+non-shareable TLBI failed three boots of three). So a core can hold entries another process loaded under the same hardware
+ASID, or another shared region's global ones, which the local flushes and the per-vCPU bookkeeping never see, and two pmaps that
+share an ASID can run at once on two vCPUs that then trade cores, with no switch and no flush at all. The guest's macOS runs
+some 500 processes, so most hardware ASIDs are shared.
+
+Give every pmap a hardware ASID of its own: HAS_16BIT_ASID for the board (TCR_EL1.AS from the first instruction; the CPUs
+report 16-bit ASIDs, ID_AA64MMFR0_EL1 0x2100022200101122), so vasid N runs as ASID N + 1, nothing aliases, and pmap_destroy's
+broadcast flush (aside1is) clears an ASID on every core before it is reused. And map the shared region non-global
+(PMAP_NESTED_NONGLOBAL), as xnu already does for each twig a process has unnested: every user entry is then tagged with its
+process's ASID. Boot argument avf-nested-ng=0 restores the global shared region mappings, for an A/B. pmap_init panics if the
+CPU has 8-bit ASIDs (TCR_EL1.AS would be RES0 and the ASIDs would alias with no flush) and prints a line with the setup.
+cpu_data_init cleared cpu_sw_asids, which does not exist with HAS_16BIT_ASID; Apple builds this pmap only with 8-bit ASIDs.
+---
+ osfmk/arm/pmap/pmap.c           | 41 +++++++++++++++++++++++++++++++++
+ osfmk/arm64/cpu.c               |  2 ++
+ pexpert/pexpert/arm64/BCM2837.h | 10 ++++++++
+ 3 files changed, 53 insertions(+)
+
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 79d0bc1..f20e51c 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -536,6 +536,13 @@ SECURITY_READ_ONLY_LATE(boolean_t)   pmap_panic_dev_wimg_on_managed = FALSE;
+ MARK_AS_PMAP_DATA SIMPLE_LOCK_DECLARE(asid_lock, 0);
+ SECURITY_READ_ONLY_LATE(uint32_t) pmap_max_asids = 0;
+ SECURITY_READ_ONLY_LATE(uint16_t) asid_chunk_size = 0;
++#if PMAP_NESTED_NONGLOBAL
++/*
++ * The shared region's mappings are non-global (tagged with the ASID of the process that walked them) unless the boot argument
++ * avf-nested-ng is 0, which restores the global ones (for an A/B). See the board's PMAP_NESTED_NONGLOBAL.
++ */
++SECURITY_READ_ONLY_LATE(bool) pmap_nested_nonglobal = true;
++#endif /* PMAP_NESTED_NONGLOBAL */
+ SECURITY_READ_ONLY_LATE(__static_testable bitmap_t*) asid_bitmap;
+ #if !HAS_16BIT_ASID
+ SECURITY_READ_ONLY_LATE(int) pmap_asid_plru = 1;
+@@ -2307,6 +2314,14 @@ pmap_bootstrap(
+ 	pmap_lock_init(kernel_pmap);
+ 
+ 	pmap_max_asids = pmap_compute_max_asids();
++#if PMAP_NESTED_NONGLOBAL
++	{
++		unsigned int nested_ng = 1;
++		if (PE_parse_boot_argn("avf-nested-ng", &nested_ng, sizeof(nested_ng))) {
++			pmap_nested_nonglobal = (nested_ng != 0);
++		}
++	}
++#endif /* PMAP_NESTED_NONGLOBAL */
+ #if HAS_16BIT_ASID
+ 	asid_chunk_size = MAX_HW_ASIDS;
+ #else
+@@ -2842,6 +2857,27 @@ pmap_init(
+ 	if ((uint32_t)hard_maxproc > pmap_max_asids) {
+ 		hard_maxproc = pmap_max_asids;
+ 	}
++
++#if HAS_16BIT_ASID && defined(BCM2837)
++	/*
++	 * TCR_EL1.AS is set from the first instruction (TCR_EL1_BOOT), and every pmap gets the hardware ASID vasid + 1, up to
++	 * pmap_max_asids. On a CPU with 8-bit ASIDs (ID_AA64MMFR0_EL1.ASIDBits, bits 7:4, 0 rather than 2) AS is RES0 and those
++	 * would alias with no flush at all; no user pmap exists yet, so stop here.
++	 */
++	const uint64_t mmfr0 = __builtin_arm_rsr64("ID_AA64MMFR0_EL1");
++	if (((mmfr0 >> 4) & 0xf) != 2) {
++		panic("pmap: this kernel gives each address space a 16-bit ASID of its own, but ID_AA64MMFR0_EL1 0x%llx has 8-bit ASIDs",
++		    mmfr0);
++	}
++	printf("pmap: a hardware ASID per address space (16-bit, %u), shared region mappings %s, ID_AA64MMFR0_EL1 0x%llx\n",
++	    pmap_max_asids,
++#if PMAP_NESTED_NONGLOBAL
++	    pmap_nested_nonglobal ? "non-global" : "global (avf-nested-ng=0)",
++#else
++	    "global",
++#endif /* PMAP_NESTED_NONGLOBAL */
++	    mmfr0);
++#endif /* HAS_16BIT_ASID && defined(BCM2837) */
+ }
+ 
+ /**
+@@ -6162,6 +6198,11 @@ pmap_construct_pte(
+ 	} else {
+ 		if (pmap->type != PMAP_TYPE_NESTED) {
+ 			pte |= ARM_PTE_NG;
++#if PMAP_NESTED_NONGLOBAL
++		} else if (pmap_nested_nonglobal) {
++			/* As if every twig of the region were unnested already: no process may hit another's entry (see the board). */
++			pte |= ARM_PTE_NG;
++#endif /* PMAP_NESTED_NONGLOBAL */
+ 		} else if ((pmap->nested_region_unnested_table_bitmap)
+ 		    && (va >= pmap->nested_region_addr)
+ 		    && (va < (pmap->nested_region_addr + pmap->nested_region_size))) {
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index d10d7a1..c572f6e 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -882,7 +882,9 @@ cpu_data_init(cpu_data_t *cpu_data_ptr)
+ 	pmap_cpu_data_ptr->pv_free_spill_marker = NULL;
+ #if !CONFIG_SPTM
+ 	pmap_cpu_data_ptr->cpu_nested_pmap = (struct pmap *) NULL;
++#if !HAS_16BIT_ASID
+ 	bzero(&(pmap_cpu_data_ptr->cpu_sw_asids[0]), sizeof(pmap_cpu_data_ptr->cpu_sw_asids));
++#endif /* !HAS_16BIT_ASID */
+ #endif
+ #endif /* !XNU_MONITOR */
+ 	cpu_data_ptr->halt_status = CPU_NOT_HALTED;
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+index eff02bc..b9a1dc0 100644
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -17,6 +17,16 @@
+ #define BCM2837_BRINGUP
+ #define ARM_ARCH_TIMER
+ 
++/*
++ * Android AVF: a vCPU is a host thread that moves between physical cores, and the hypervisor (GenieZone) leaves the TLB entries
++ * it made on the core it moved away from (avf/firmware/patches/edk2/0002). A core-local TLBI then misses them, and the pmap's
++ * bookkeeping of what each CPU's TLB may hold is per vCPU, not per core. So no live user address space may share a hardware
++ * ASID with another, and none of its mappings may be global: 16-bit ASIDs (TCR_EL1.AS), one per pmap, and non-global
++ * mappings of the shared region (PMAP_NESTED_NONGLOBAL, osfmk/arm/pmap/pmap.c).
++ */
++#define HAS_16BIT_ASID 1
++#define PMAP_NESTED_NONGLOBAL 1
++
+ #define __ARM_ARCH__              8
+ #define __ARM_VMSA__              8
+ #define __ARM_VFP__               4
+-- 
+2.43.0
+

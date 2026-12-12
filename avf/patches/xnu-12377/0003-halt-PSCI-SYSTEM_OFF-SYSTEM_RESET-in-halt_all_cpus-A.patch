@@ -1,0 +1,62 @@
+From a3e2b126791676de39ac99efd7600382cd970b9a Mon Sep 17 00:00:00 2001
+From: avf <avf@localhost>
+Date: Sat, 5 Dec 2026 21:35:11 +0900
+Subject: [PATCH] halt: PSCI SYSTEM_OFF / SYSTEM_RESET in halt_all_cpus
+ (Android AVF)
+
+Nothing registers PE_halt_restart on AVF, so `shutdown -h now` ran through the service shutdown, PEHaltRestart(kPEHaltCPU)
+returned, the CPU spun and the 30 s shutdown timer panicked with "Halt/Restart Timed Out" (IOPlatformExpert.cpp); after any panic
+"MACH Reboot" spun the same way and the VM never ended. With eight vCPUs PEHaltRestart did not return at all ("CPU halted", then
+nothing). crosvm takes PSCI calls over HVC (the FDT's /psci node), and SYSTEM_OFF or SYSTEM_RESET ends the VM, so `vm run` returns.
+The call comes before PEHaltRestart: the system shutdown is complete by then.
+---
+ osfmk/arm64/machine_routines.c | 24 ++++++++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index fdd5b29..c14deb3 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -923,15 +923,39 @@ ml_get_machine_mem(void)
+ 	return machine_info.memory_size;
+ }
+ 
++#if !defined(APPLE_ARM64_ARCH_FAMILY)
++/*
++ * Android AVF: no driver registers PE_halt_restart. With one CPU, PEHaltRestart returns without stopping anything and the shutdown
++ * timer it armed panics 30 s later ("Halt/Restart Timed Out"); with several it never returns. After a panic the CPU spins in place.
++ * crosvm implements PSCI over HVC (the FDT's /psci method): SYSTEM_OFF and SYSTEM_RESET end the VM, and `vm run` returns. By the
++ * time halt_all_cpus runs, the system shutdown is complete, so the call comes before PEHaltRestart.
++ */
++#define AVF_PSCI_SYSTEM_OFF     0x84000008u
++#define AVF_PSCI_SYSTEM_RESET   0x84000009u
++
++static void
++avf_psci_system(uint32_t function)
++{
++	register uint64_t x0 __asm__("x0") = function;
++	__asm__ volatile ("hvc #0" : "+r"(x0) : : "x1", "x2", "x3", "memory");
++}
++#endif
++
+ __attribute__((noreturn))
+ void
+ halt_all_cpus(boolean_t reboot)
+ {
+ 	if (reboot) {
+ 		printf("MACH Reboot\n");
++#if !defined(APPLE_ARM64_ARCH_FAMILY)
++		avf_psci_system(AVF_PSCI_SYSTEM_RESET);
++#endif
+ 		PEHaltRestart(kPERestartCPU);
+ 	} else {
+ 		printf("CPU halted\n");
++#if !defined(APPLE_ARM64_ARCH_FAMILY)
++		avf_psci_system(AVF_PSCI_SYSTEM_OFF);
++#endif
+ 		PEHaltRestart(kPEHaltCPU);
+ 	}
+ 	while (1) {
+-- 
+2.43.0
+

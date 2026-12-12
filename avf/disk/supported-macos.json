@@ -1,0 +1,80 @@
+{
+ "SPDX-License-Identifier": "BSD-2-Clause-Patent",
+ "schema": 1,
+ "about": "The macOS builds this project is known to boot in the Android AVF VM (avf/docs/reports/macos-versions.md). avf/disk/check-ipsw.py reads it; the app would ship a copy. One entry per macOS release (ProductVersion). An entry names every restore image build it was made from, by role, because one release can need two images: the OS volumes come from one build and the VM kernel collection from another (avf/k27/product-avf.json). Nothing here is Apple material: version and build strings, our own patch names and test results.",
+ "roles": {
+  "os": "The System volume, the SystemOS and App cryptexes and their trust caches (avf/disk/make-avf-disk.py).",
+  "kernel": "The virtual Mac's kernel collection and DeviceTree (BuildIdentity of device class vma2macosap), whose kexts are linked with the kernel built from source (avf/k27/build.sh)."
+ },
+ "status_values": {
+  "supported": "Built and booted on the tablet; the tests below were run on it. check-ipsw.py exits 0.",
+  "testing": "Builds, not through the tests yet. check-ipsw.py exits 2 unless --allow-testing.",
+  "broken": "Known not to work; known_issues says why. check-ipsw.py exits 2.",
+  "retired": "Worked once; no longer built or tested. check-ipsw.py exits 2."
+ },
+ "unknown_policy": {
+  "same_version_other_build": "refuse: the Metal plugin's hooks are keyed to one build's shared cache and the kernel collection to one build's kexts",
+  "other_version": "refuse"
+ },
+ "entries": [
+  {
+   "id": "27.2",
+   "product_name": "macOS",
+   "product_version": "27.2",
+   "status": "supported",
+   "builds": [
+    {
+     "build": "26B8125",
+     "roles": ["os"],
+     "device_class": "k114sap",
+     "components": ["OS", "Cryptex1,SystemOS", "Cryptex1,AppOS", "StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
+    },
+    {
+     "build": "26B123",
+     "roles": ["kernel"],
+     "device_class": "vma2macosap",
+     "components": ["KernelCache", "DeviceTree"]
+    }
+   ],
+   "kernel": {
+    "xnu_source": "xnu-12377.121.6",
+    "darwin_version": "25.5.0",
+    "config": "DEVELOPMENT_ARM64_BCM2837",
+    "base_series": "macOS-DroidVM 524d27b, k27 (xnu-12377 adapted to the kexts of macOS 27)",
+    "note": "The kernel source is one major release older than the userland: no xnu source of macOS 27 is used."
+   },
+   "patch_sets": [
+    {"name": "xnu", "path": "avf/patches/xnu-12377", "first": "0001", "last": "0010"},
+    {"name": "macos-droidvm", "path": "avf/patches/macos-droidvm", "first": "0001", "last": "0007"},
+    {"name": "edk2", "path": "avf/firmware/patches/edk2", "first": "0001", "last": "0002"},
+    {"name": "edk2-gunyah", "path": "avf/firmware/patches/edk2-gunyah", "first": "0001", "last": "0003"}
+   ],
+   "kexts": ["AVFVirtioBlock", "AVFDisplayLink", "AVFAccelerator", "AVFInput", "AVFVsock", "DroidVMDisplay", "DroidVMEthernet", "ARMPlatformStandIn", "NativeAES"],
+   "build_keyed": [
+    {"what": "avf/metal/AVFSoftMetal.mm: QuartzCore and SkyLight code addresses and structure offsets", "keyed_to": "26B8125", "on_mismatch": "each hook checks the code it patches and stays off; the log says: not the QuartzCore / SkyLight of macOS 27.2"},
+    {"what": "avf/k27/kc-move-text.py and avf/kext/*.json vtable slot counts", "keyed_to": "26B123", "on_mismatch": "kc-build27 stops (unresolved symbols, problem slots) or kc-move-text.py stops on a word it cannot fix"}
+   ],
+   "tests": [
+    {"name": "boot to the root shell on the serial console", "result": "pass", "date": "2026-12-05", "evidence": "avf/README.md"},
+    {"name": "seven APFS volumes mounted, launchd, clean shutdown (PSCI)", "result": "pass", "date": "2026-12-05", "evidence": "avf/README.md"},
+    {"name": "desktop (WindowServer, Dock, Finder), CPU compositing", "result": "pass", "date": "2026-12-06", "evidence": "avf/README.md, GUI"},
+    {"name": "eight vCPUs", "result": "pass", "date": "2026-12-06", "evidence": "avf/README.md"},
+    {"name": "touch and keyboard (AVFInput)", "result": "pass", "date": "2026-12-06", "evidence": "avf/README.md"},
+    {"name": "vsock channel (AVFVsock)", "result": "pass", "date": "2026-12-06", "evidence": "avf/docs/reports/vsock-channel.md"},
+    {"name": "WindowServer on the tablet's GPU (WS2)", "result": "pass", "date": null, "evidence": "avf/docs/reports/gpu-app-renderer.md (gp39)"},
+    {"name": "network (ddnetd, NAT), App Store", "result": "pass", "date": null, "evidence": "avf/README.md (gp30, gp43c)"},
+    {"name": "sound (DarwinDroidAudio), YouTube video in Safari", "result": "pass", "date": null, "evidence": "avf/README.md (gp45d, gp47)"},
+    {"name": "arm64 (not arm64e) apps, Electron apps", "result": "pass", "date": null, "evidence": "avf/README.md (gp30; xnu patches 0006, 0007)"},
+    {"name": "no random stack guard or PAC crashes under vCPU migration", "result": "pass", "date": "2026-12-08", "evidence": "avf/docs/reports/stack-guard-crashes.md"},
+    {"name": "Spotlight", "result": "pass", "date": "2026-12-10", "evidence": "avf/docs/reports/spotlight.md"},
+    {"name": "tablet folder over NFS", "result": "pass", "date": null, "evidence": "avf/README.md (gp39)"},
+    {"name": "apps' Metal device: Weather, Maps", "result": "partial", "date": null, "evidence": "avf/docs/reports/gpu-app-renderer.md"}
+   ],
+   "known_issues": [
+    "Music and TV playback: FairPlay refuses in the VM.",
+    "Weather: one shader (a cube texture sample) is not translated.",
+    "In-guest Software Update must stay off (avf/net/guest/stage-ddnetd.py turns the automatic checks off): it cannot install into this disk and boot chain."
+   ]
+  }
+ ]
+}

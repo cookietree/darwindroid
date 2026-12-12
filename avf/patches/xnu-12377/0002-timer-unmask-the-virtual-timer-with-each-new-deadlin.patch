@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: avf <avf@localhost>
+Date: Sat, 5 Dec 2026 18:54:30 +0900
+Subject: [PATCH 2/2] timer: unmask the virtual timer with each new deadline
+ (Android AVF, GenieZone)
+
+GenieZone sets CNTV_CTL_EL0.IMASK when it injects the virtual timer's interrupt (PPI 27) and expects the guest to clear it;
+ArmCpu's handler only calls rtclock_intr, whose new deadline writes CNTV_TVAL_EL0, so the timer stayed masked after its first
+interrupt. The same quirk stopped edk2's timer (avf/firmware/patches/edk2/0001).
+---
+ osfmk/arm64/machine_routines.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index f456377..fdd5b29 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2533,6 +2533,14 @@ ml_set_decrementer(uint32_t dec_value)
+ 		cdp->cpu_set_decrementer_func((uint32_t)counter_value);
+ 	} else {
+ 		__builtin_arm_wsr64(KERNEL_CNTV_TVAL_EL0, counter_value);
++#if !defined(APPLE_ARM64_ARCH_FAMILY)
++		/*
++		 * Android AVF on MediaTek GenieZone: the hypervisor masks the virtual timer (CNTV_CTL_EL0.IMASK) when it injects the
++		 * timer interrupt and leaves the unmasking to the guest, as Linux does when it programs the next event. Without this
++		 * the timer fires once and never again. Elsewhere IMASK is already clear and the write changes nothing.
++		 */
++		__builtin_arm_wsr64(KERNEL_CNTV_CTL_EL0, CNTV_CTL_EL0_ENABLE);
++#endif
+ 	}
+ }
+ 

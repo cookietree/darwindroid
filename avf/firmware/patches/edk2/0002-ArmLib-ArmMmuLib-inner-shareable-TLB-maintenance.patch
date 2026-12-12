@@ -1,0 +1,137 @@
+ArmLib, ArmMmuLib: invalidate TLB entries in the Inner Shareable domain (GenieZone vCPU migration)
+
+EDK II invalidates the boot CPU's TLB entries with non-shareable TLBI and DSB (tlbi vaae1 / vmalle1, dsb nsh): enough on bare
+metal, where the code runs on one physical CPU. Under MediaTek GenieZone (Galaxy Tab S11, crosvm through AVF) a vCPU is an
+ordinary host thread that moves between physical cores, and the hypervisor appears not to drop the stale entries left on the
+core it moved away from. When the screen is off, Android confines the VM to four cores (cpuset "moderate"), and the vCPU threads
+migrate a lot. Booting with four vCPUs (CpuTopology.cpuCount(4), no per-vCPU pinning) then failed three times out of three
+(2026-12-07). Each failure was an instruction abort, permission fault, third level, in a different DXE driver (PciHotPlugInitDxe,
+SecurityStubDxe, SmbiosPlatformDxe), right after the memory protection code had changed page attributes. With Inner Shareable
+maintenance (vaae1is, vmalle1is, dsb ish), which reaches every core the vCPU may have run on, the same configuration booted three
+times out of three.
+
+diff --git a/ArmPkg/Library/ArmLib/AArch64/AArch64Support.S b/ArmPkg/Library/ArmLib/AArch64/AArch64Support.S
+index 54a2b8ce..43ed10ba 100644
+--- a/ArmPkg/Library/ArmLib/AArch64/AArch64Support.S
++++ b/ArmPkg/Library/ArmLib/AArch64/AArch64Support.S
+@@ -57,13 +57,13 @@ ASM_FUNC(ArmEnableMmu)
+ 2: mrs     x0, sctlr_el2       // Read System control register EL2
+ 4: orr     x0, x0, #CTRL_M_BIT // Set MMU enable bit
+    EL1_OR_EL2(x1)
+-1: tlbi    vmalle1
+-   dsb     nsh
++1: tlbi    vmalle1is
++   dsb     ish
+    isb
+    msr     sctlr_el1, x0       // Write back
+    b       4f
+-2: tlbi    alle2
+-   dsb     nsh
++2: tlbi    alle2is
++   dsb     ish
+    isb
+    msr     sctlr_el2, x0       // Write back
+ 4: isb
+@@ -78,10 +78,10 @@ ASM_FUNC(ArmDisableMmu)
+ 4: and     x0, x0, #~CTRL_M_BIT  // Clear MMU enable bit
+    EL1_OR_EL2(x1)
+ 1: msr     sctlr_el1, x0        // Write back
+-   tlbi    vmalle1
++   tlbi    vmalle1is
+    b       4f
+ 2: msr     sctlr_el2, x0        // Write back
+-   tlbi    alle2
++   tlbi    alle2is
+ 4: dsb     sy
+    isb
+    ret
+diff --git a/ArmPkg/Library/ArmLib/AArch64/ArmLibSupport.S b/ArmPkg/Library/ArmLib/AArch64/ArmLibSupport.S
+index d3573070..0e651580 100644
+--- a/ArmPkg/Library/ArmLib/AArch64/ArmLibSupport.S
++++ b/ArmPkg/Library/ArmLib/AArch64/ArmLibSupport.S
+@@ -110,25 +110,25 @@ ASM_FUNC(ArmSetMAIR)
+ //  IN VOID  *MVA                    // X1
+ //  );
+ ASM_FUNC(ArmUpdateTranslationTableEntry)
+-   dsb     nshst
++   dsb     ishst
+    lsr     x1, x1, #12
+    EL1_OR_EL2(x2)
+-1: tlbi    vaae1, x1             // TLB Invalidate VA , EL1
++1: tlbi    vaae1is, x1           // TLB Invalidate VA , EL1, Inner Shareable
+    mrs     x2, sctlr_el1
+    b       4f
+-2: tlbi    vae2, x1              // TLB Invalidate VA , EL2
++2: tlbi    vae2is, x1            // TLB Invalidate VA , EL2, Inner Shareable
+    mrs     x2, sctlr_el2
+ 4: tbnz    x2, SCTLR_ELx_M_BIT_POS, 5f
+    dc      ivac, x0              // invalidate in Dcache if MMU is still off
+-5: dsb     nsh
++5: dsb     ish
+    isb
+    ret
+ 
+ ASM_FUNC(ArmInvalidateTlb)
+    EL1_OR_EL2(x0)
+-1: tlbi  vmalle1
++1: tlbi  vmalle1is
+    b     4f
+-2: tlbi  alle2
++2: tlbi  alle2is
+ 4: dsb   sy
+    isb
+    ret
+diff --git a/UefiCpuPkg/Library/ArmMmuLib/AArch64/ArmMmuLibReplaceEntry.S b/UefiCpuPkg/Library/ArmMmuLib/AArch64/ArmMmuLibReplaceEntry.S
+index 97204141..232b1cc8 100644
+--- a/UefiCpuPkg/Library/ArmMmuLib/AArch64/ArmMmuLibReplaceEntry.S
++++ b/UefiCpuPkg/Library/ArmMmuLib/AArch64/ArmMmuLibReplaceEntry.S
+@@ -18,7 +18,7 @@
+   // clean and invalidate first so that we don't clobber
+   // adjacent entries that are dirty in the caches
+   dc    civac, x0
+-  dsb   nsh
++  dsb   ish
+ 
+   // disable the MMU
+   mrs   x8, sctlr_el\el
+@@ -37,11 +37,11 @@
+   // flush translations for the target address from the TLBs
+   lsr   x2, x2, #12
+   .if   \el == 1
+-  tlbi  vaae1, x2
++  tlbi  vaae1is, x2
+   .else
+-  tlbi  vae\el, x2
++  tlbi  vae\el\()is, x2
+   .endif
+-  dsb   nsh
++  dsb   ish
+ 
+   // re-enable the MMU
+   msr   sctlr_el\el, x8
+@@ -51,20 +51,20 @@
+ .L1_\@:
+   // write invalid entry
+   str   xzr, [x0]
+-  dsb   nshst
++  dsb   ishst
+ 
+   // flush translations for the target address from the TLBs
+   lsr   x2, x2, #12
+   .if   \el == 1
+-  tlbi  vaae1, x2
++  tlbi  vaae1is, x2
+   .else
+-  tlbi  vae\el, x2
++  tlbi  vae\el\()is, x2
+   .endif
+-  dsb   nsh
++  dsb   ish
+ 
+   // write updated entry
+   str   x1, [x0]
+-  dsb   nshst
++  dsb   ishst
+   isb
+ 
+ .L2_\@:

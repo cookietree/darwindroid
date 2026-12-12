@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: avf <avf@localhost>
+Date: Thu, 10 Dec 2026 12:00:00 +0900
+Subject: [PATCH] k27: CONFIG_VOLFS on (Spotlight's /.vol paths)
+
+Spotlight found nothing in the guest: mdfind answered 0 even 30 minutes after mdutil -E, and the index files stayed a few
+bytes long (avf/docs/reports/spotlight.md). mds and mds_stores name a file by its volume's device id and its object id and
+reach it as /.vol/DEV/ID: the crawler opens the directories it walks that way, and _oidParentForOid asks getattrlist
+(ATTR_CMN_PARENTID, FSOPT_RETURN_REALDEV) of "/.vol/%llu/%llu" (gp48: "stat succeeded, getattrlist returned error 2",
+2630 times). In the guest every such path is ENOENT, even /.vol/FSID/2 (the volume's root) of every mount, while
+fsgetpath(FSID, ID) answers for the same ids (avf/out/app-compat/gp49s). A Mac answers both.
+
+namei turns /.vol/FSID/ID into the object's real path only with CONFIG_VOLFS (bsd/vfs/vfs_lookup.c: vfs_getrealpath_with_vp
+before the lookup, its ENOENT retry and cross check after it). Without it "/.vol/..." is looked up as a plain path, and the
+root has no .vol. macOS's own configs build it: MASTER.arm64.MacOSX and MASTER.x86_64 list config_volfs in FILESYS_BASE. The
+k27 kernel builds from MASTER.arm64.bcm2837, the iOS-based config, which does not, so add it there, as 0036 and 0046 of the
+k27 series did for config_firmlinks, config_searchfs and config_file_leases. CONFIG_VOLFS appears only in vfs_lookup.c, and
+what that code calls (mount_lookupby_volfsid, VFS_ROOT, VFS_VGET, build_path, vnode_ref_ext) is built in every config. The
+option reaches the compiler as -DCONFIG_VOLFS in each component's CONFIG_DEFINES; .CFLAGS changes, so an incremental build
+recompiles the bsd objects.
+
+What volfs needs from the file systems is there already: fsgetpath works because vnode_getfromid finds the mount through
+mount_lookupby_volfsid, which takes only mounts with MNTK_PATH_FROM_ID. mount_common (vfs_syscalls.c) and, for the root
+mount, vfs_mountroot (vfs_subr.c) set that flag from the file system's VOL_CAP_FMT_PATH_FROM_ID capability, which APFS
+reports through vfs_getattr; no KPI of APFS's own is involved.
+
+Not changed: VFS_CTL_QUERY through vfs.generic.ctlbyfsid stays ENOENT for the root mount. With CONFIG_MACF,
+sysctl_vfs_ctlbyfsid asks the MAC policies about the mount's covered vnode and returns ENOENT when there is none, which is
+always the case for the root mount. The mount itself is found (getfsstat lists it through the same reference-taking
+mount_list_lookupby_fsid). mds uses the query only for its low disk space check.
+---
+ config/MASTER.arm64.bcm2837 | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+index 0c52cc6..34f2bdb 100644
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -33,7 +33,7 @@
+ #  BSD_RELEASE =    [ BSD_BASE no_printf_str no_kprintf_str secure_kernel config_imgsrc_access ]
+ #  BSD_DEV =        [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEV ]
+ #  BSD_DEBUG =      [ BSD_BASE config_netboot config_imgsrc_access pgo config_vnguard rosetta BSD_EXTRAS_DEBUG ]
+-#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs config_ext_resolver config_firmlinks config_searchfs config_file_leases ]
++#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_triggers config_fse routefs namedstreams config_dataless_files bindfs config_ext_resolver config_firmlinks config_searchfs config_file_leases config_volfs ]
+ #  FILESYS_RELEASE= [ FILESYS_BASE ]
+ #  FILESYS_DEV =    [ FILESYS_BASE fdesc config_union_mounts ]
+ #  FILESYS_DEBUG =  [ FILESYS_BASE fdesc config_union_mounts ]
+-- 
+2.56.0
+

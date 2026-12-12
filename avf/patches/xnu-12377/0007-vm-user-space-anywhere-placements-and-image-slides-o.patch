@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: avf <avf@localhost>
+Date: Mon, 7 Dec 2026 15:00:00 +0900
+Subject: [PATCH] vm: user-space anywhere placements and image slides on 16K
+ boundaries, for V8's 16K pages on arm64 macOS
+
+On arm64 macOS V8 takes the page size to be 16K without asking (OS::AllocatePageSize returns kAppleArmPageSize). Its flag
+values (v8_flags) are a 16K-aligned, 16K-sized object in the image's __DATA, and V8::Initialize memory-protects them
+(FlagList::FreezeFlags -> OS::SetDataReadOnly), which first CHECKs that the address is a multiple of 16K. In the guest dyld
+put Electron Framework at 0x10cb53000, a 4K boundary (the kernel's user maps have 4K pages, macOS-DroidVM's 0002), so
+v8_flags sat at 0x1181e3000 and every Electron renderer (Code Helper (Renderer) of VS Code 1.149.0, Electron 43.8.13) died
+at start with EXC_BREAKPOINT at Electron Framework +0x20e99a4, the CHECK's brk #0. The main process does not freeze its flags
+(Electron passes --no-freeze-flags-after-init there), so it ran. Chromium and other V8 embedders that leave the default on
+die the same way whenever their image lands off a 16K boundary.
+
+macOS-DroidVM's 0044 puts mmap's anywhere placements on 16K boundaries, but dyld reserves a dylib's range with
+vm_allocate(VM_FLAGS_ANYWHERE), and the kernel slides the executable and dyld by 4K pages. Now:
+- vm_map_locate_space_anywhere, which every anywhere placement in a user map goes through (vm_allocate, mach_vm_map, mmap,
+  mach_vm_remap, out-of-line message memory), aligns the start to 16K for maps whose pages are smaller than that;
+- load_machfile rounds the executable's and dyld's slides up to 16K.
+Sizes and fixed placements stay 4K-granular, and vm_page_size stays 4K. VM_FLAGS_RANDOM_ADDR placements (not used by dyld,
+mmap or V8) keep 4K granularity. With this, every image's base sits on a 16K boundary, as on Apple's 16K kernels.
+---
+ bsd/kern/mach_loader.c |  7 +++++++
+ osfmk/vm/vm_map.c      | 12 ++++++++++++
+ 2 files changed, 19 insertions(+)
+
+diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -856,6 +856,13 @@ load_machfile(
+ 		dyld_aslr_page_offset = (dyld_aslr_page_offset %
+ 		    (vm_map_get_max_loader_aslr_slide_pages(map) - 1)) + 1;
+ 		dyld_aslr_page_offset <<= vm_map_page_shift(map);
++#if defined(__arm64__) && !__ARM_16K_PG__
++		/* The executable and dyld slide by whole 16K pages, as on Apple's 16K kernels (see vm_map_locate_space_anywhere). */
++		if (vm_map_page_shift(map) < SIXTEENK_PAGE_SHIFT) {
++			aslr_page_offset = (aslr_page_offset + SIXTEENK_PAGE_MASK) & ~(int64_t)SIXTEENK_PAGE_MASK;
++			dyld_aslr_page_offset = (dyld_aslr_page_offset + SIXTEENK_PAGE_MASK) & ~(int64_t)SIXTEENK_PAGE_MASK;
++		}
++#endif /* __arm64__ && !__ARM_16K_PG__ */
+ 
+ 		aslr_page_offset += aslr_section_offset;
+ 	}
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -2660,6 +2660,18 @@ vm_map_locate_space_anywhere(
+ 	assert(!vmk_flags.vmf_fixed);
+ 	assert(!vmk_flags.vmkf_beyond_max);
+ 
++#if defined(__arm64__) && !__ARM_16K_PG__
++	/*
++	 * A 4K kernel under arm64 macOS user space, which takes pages for 16K: an anywhere placement in a user map starts on a 16K
++	 * boundary, as on Apple's 16K kernels (macOS-DroidVM's 0044 did this for mmap alone). That covers the Mach calls too,
++	 * vm_allocate first: dyld reserves a dylib's range with it, and V8 CHECKs that its page-aligned data in the image
++	 * (v8_flags, alignas(16K)) starts on a 16K boundary before it mprotects it (OS::SetDataReadOnly).
++	 */
++	if (vm_map_pmap(map) != kernel_pmap && VM_MAP_PAGE_SHIFT(map) < SIXTEENK_PAGE_SHIFT) {
++		mask |= SIXTEENK_PAGE_MASK;
++	}
++#endif /* __arm64__ && !__ARM_16K_PG__ */
++
+ 	if (__improbable(map->wait_for_space)) {
+ 		/*
+ 		 * support for "wait_for_space" is minimal,

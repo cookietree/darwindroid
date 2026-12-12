@@ -1,0 +1,331 @@
+SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+metal2vulkan translator: a texture sample, gather, read or query whose result nothing observes goes before lowering, as
+Metal's own compiler drops it (applies to metal2vulkan 87a869f after AdrenoMetal bfb49d4's bridge/patches 0001-0014
+and 0096 and licensed-m2v-0001-0005). On the tablet (gp45) Weather's VFX particle pipelines were refused with
+Unsupported { Lowering(Texture), needs NotImplemented } at air.sample_texture_cube.v4f16 in particle_quad_frag (macOS 27.2):
+its sample_animated_texture helper samples the material's argument-buffer texture (a texture2d<half> member) as a 2D, 3D
+or 2D-array texture per enable_texture_2d/3d/2d_array, and with enable_texture_cube the function samples the same member as
+a cube, the phi after the branch taking the cube's result. SCCP folds that phi, which leaves the first sample with no use;
+canonicalization kept it (a texture call was never value_only), so texture slot planning saw two shapes on the member's heap
+group (HeapPlan::observe) and refused the function.
+- canon/interface.rs: value_only takes a texture operation that only reads (reads_texture_only: Sample, SampleGrad, Gather,
+  Read, Query, IsNull, GetNull, CalculateLod), so unobserved_code deletes one nothing observes with the handle loads only it
+  read, before pruning and lowering. A write, an atomic, a fence, an imageblock slice write and a block read stay. Apple
+  declares the reads memory(argmem: read) willreturn; their convergent only forbids moving a call, not deleting a dead one.
+- Cache: cache::SEMANTICS_VERSION 2305 (output changes for a function that kept such a read). ARTIFACT_FORMAT_VERSION is
+  unchanged (596).
+- Tests: tests/engine_dead_texture_reads.rs (new, hand-written AIR): one argument-buffer member declared texture2d<half>,
+  sampled as 2D and, after an always-taken branch, as a cube; with the 2D result dead the kernel compiles on every committed
+  profile with the sampled heap and its image heap groups are cubes alone; with both results stored it stays refused as
+  Lowering(Texture), NotImplemented. canon/tests.rs an_absent_texture_read_beyond_texture_calls_stays_for_lowering: in its
+  Compared case the sample's result goes nowhere, so the sample now goes too (the absent handle is still listed for the
+  comparison).
+Checked on macOS with the scratch tree: cargo test -p metal2vulkan-air passes (577); cargo test -p metal2vulkan fails only as
+without this patch (spirv-val and metal-as missing on this Mac, which also stops the new dead-2D test at its L3 step after
+the compile and heap-group checks pass; golden_hashes 17831 cells already stale; api_signatures and refusal_surface for
+AdrenoMetal's runtime records). The metal2vulkan CLI translates VFX's particle_quad_vert + particle_quad_frag of macOS 27.2
+with enable_texture_cube and enable_texture_2d, 3d or 2d_array under a Mali vkjson profile with "verified: PASS", the
+fragment holding one cube image type and one sample.
+
+diff --git a/crates/metal2vulkan-air/src/canon/interface.rs b/crates/metal2vulkan-air/src/canon/interface.rs
+index 20870d4..3bfde46 100644
+--- a/crates/metal2vulkan-air/src/canon/interface.rs
++++ b/crates/metal2vulkan-air/src/canon/interface.rs
+@@ -1013,7 +1013,9 @@ fn absent_values(
+ /// guard, and an absent argument's unobserved reads take `undef`, so an absent texture table's
+ /// element addresses, an `array_ref` built from it, a phi of a texture with an absent one, or a
+ /// handle table copied into a stack struct that nothing reads can outlive every use; no lowering of
+-/// them is then ever needed.
++/// them is then ever needed. So can a texture sample, gather, read or query whose result a folded
++/// `phi` or branch no longer takes ([`reads_texture_only`]): it goes with the handle loads only it
++/// read, and texture lowering never plans a slot or heap group for it.
+ pub(super) fn unobserved_code(
+     parts: &mut ModuleParts,
+     func: FuncId,
+@@ -1221,7 +1223,8 @@ enum Read {
+ /// changes nothing: SCCP's pure operations (arithmetic, casts, compares, `select`, element and
+ /// member access, GEPs, phis, non-volatile loads), calls of the value-only intrinsic families
+ /// (math, conversions, packing, `bool` reductions; `llvm` float and integer operations) that take
+-/// no pointer, and an absent read other than a texture atomic ([`FunctionConstant::AbsentRead`]).
++/// no pointer, an absent read other than a texture atomic ([`FunctionConstant::AbsentRead`]), and
++/// a texture operation that only reads ([`reads_texture_only`]).
+ fn value_only(kind: &InstKind) -> bool {
+     if is_pure(kind) {
+         return true;
+@@ -1233,6 +1236,9 @@ fn value_only(kind: &InstKind) -> bool {
+         // A pointer operand is memory the call may write (`sincos` stores its cosine through
+         // one): such a call is a side effect, not a value.
+         Callee::Air { op, .. } => {
++            if let AirIntrinsic::Texture(t) = op {
++                return reads_texture_only(t.op);
++            }
+             // An absent read only reports that something observes its result; an absent texture
+             // atomic also writes, which Metal's answer for is not measured.
+             if let AirIntrinsic::FunctionConstant(FunctionConstant::AbsentRead(t)) = op {
+@@ -1271,6 +1277,37 @@ fn value_only(kind: &InstKind) -> bool {
+     }
+ }
+ 
++/// Whether texture operation `op` only reads: a sample, a gather, a read, a size or level query,
++/// a null check or a null handle, and an LOD calculation. Its result is all it gives (the texel and
++/// its residency byte), as Apple's declarations state (`memory(argmem: read)`, `willreturn`), so
++/// one whose result nothing observes goes, as Metal's own compiler drops it. Its `convergent` only
++/// keeps a call from being moved into other control flow; deleting one moves nothing. A write, an
++/// atomic, a fence, an imageblock slice write and a block read (which writes through its pointers)
++/// stay.
++///
++/// Specialization leaves such reads where it removes their only use: a function that samples one
++/// argument-buffer texture as a 2D texture in one helper and, under a function constant, as a cube
++/// keeps the 2D sample with SCCP's `phi` taking the cube's result. Kept, it gives the member's heap
++/// group a second shape, which texture lowering cannot bind (VFX's `particle_quad_frag` with
++/// `enable_texture_cube` and `enable_texture_2d`, macOS 27.2).
++fn reads_texture_only(op: TexOp) -> bool {
++    match op {
++        TexOp::Sample { .. }
++        | TexOp::SampleGrad { .. }
++        | TexOp::Gather { .. }
++        | TexOp::Read
++        | TexOp::Query(_)
++        | TexOp::IsNull
++        | TexOp::GetNull
++        | TexOp::CalculateLod { .. } => true,
++        TexOp::Write
++        | TexOp::Atomic(_)
++        | TexOp::Fence
++        | TexOp::WriteImageblockSlice
++        | TexOp::BlockRead => false,
++    }
++}
++
+ /// The observation's state: how each parameter is read, which instructions are observed, and
+ /// the worklist of those whose operands are not yet observed.
+ struct Observation {
+diff --git a/crates/metal2vulkan-air/src/canon/tests.rs b/crates/metal2vulkan-air/src/canon/tests.rs
+index 412741c..b833942 100644
+--- a/crates/metal2vulkan-air/src/canon/tests.rs
++++ b/crates/metal2vulkan-air/src/canon/tests.rs
+@@ -4144,7 +4144,13 @@ fn an_absent_texture_read_beyond_texture_calls_stays_for_lowering() {
+         assert_eq!(e.absent_handles[0].name, Some(DiagName::new("tex")));
+         assert!(absent_read_ops(&e).is_empty());
+         let text = body_text(&e);
+-        assert!(text.contains("air.sample_texture_2d"), "{text}");
++        // Compared, the sample's result goes nowhere: the sample goes as a value nothing
++        // observes, and the comparison keeps the handle's read.
++        assert_eq!(
++            text.contains("air.sample_texture_2d"),
++            how == SampleUse::Parked,
++            "{how:?}: {text}"
++        );
+         assert!(text.contains("%a0"), "{text}");
+     }
+     // Read only by its call, it is rewritten as before and not listed; so is one a stack slot held
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 8808598..431a262 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2304;
++pub const SEMANTICS_VERSION: u32 = 2305;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/tests/engine_dead_texture_reads.rs b/crates/metal2vulkan/src/tests/engine_dead_texture_reads.rs
+new file mode 100644
+index 0000000..943da47
+--- /dev/null
++++ b/crates/metal2vulkan/src/tests/engine_dead_texture_reads.rs
+@@ -0,0 +1,179 @@
++//! A texture sample whose result specialization leaves unused goes before texture lowering plans
++//! the slot or heap group it reads, as Metal's own compiler drops it.
++//!
++//! The shape is VFX's `particle_quad_frag` (macOS 27.2) with `enable_texture_cube` and
++//! `enable_texture_2d`: one argument-buffer member, declared a `texture2d<half>`, is sampled as a
++//! 2D texture in one helper, and then, under a constant, as a cube, the `phi` after the branch
++//! taking the cube's result. SCCP folds the branch and the `phi`, which leaves the 2D sample with
++//! no use. Kept, it gave the member's heap group a second shape, and lowering refused the
++//! function (`Unsupported { Lowering(Texture), needs NotImplemented }` at the cube sample). Here
++//! the kernels are written by hand (no Apple code), the constant a literal branch:
++//!
++//! - **`dtr_dead_2d`**: the 2D sample's result is dead once the branch folds. The kernel compiles
++//!   on every committed profile with the sampled heap, passes L3, and its heap groups are cubes
++//!   alone: the 2D sample left nothing behind.
++//! - **`dtr_both_live`**, the control: both results are stored. The member is still sampled as
++//!   two shapes, which stays refused as before.
++//!
++//! `llvm-as` assembles the kernels; without it the tests skip visibly.
++
++use std::sync::atomic::{AtomicU64, Ordering};
++
++use crate::error::{Error, Feature, LowerFamily, Needs};
++use crate::pipeline::sym::{HandleClass, ImageDim, ResourceKind};
++use crate::pipeline::testing::{compile, link_and_validate, llvm_assemble, AssembleError};
++use crate::spirv::testing::committed_profiles;
++
++const HEADER: &str = "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n";
++
++fn assemble(name: &str, body: &str) -> Option<Vec<u8>> {
++    static NEXT: AtomicU64 = AtomicU64::new(0);
++    let dir = std::env::temp_dir().join(format!(
++        "m2v-dead-texture-reads-{}-{}-{name}",
++        std::process::id(),
++        NEXT.fetch_add(1, Ordering::Relaxed)
++    ));
++    std::fs::create_dir_all(&dir).expect("scratch");
++    let ll = dir.join("k.ll");
++    std::fs::write(&ll, format!("{HEADER}{body}")).expect("write");
++    let r = llvm_assemble(&ll);
++    let _ = std::fs::remove_dir_all(&dir);
++    match r {
++        Ok(b) => Some(b),
++        Err(AssembleError::Missing(why)) => {
++            eprintln!("SKIPPED: {why}");
++            None
++        }
++        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}"),
++    }
++}
++
++/// Two kernels over one argument buffer `{ texture2d<half, sample> t; sampler s; }`: each samples
++/// `t` as a 2D texture, then, under a branch that is always taken, as a cube. `dtr_dead_2d` stores
++/// the `phi` of the two (the cube's once the branch folds); `dtr_both_live` stores both.
++const KERNELS: &str = r#"%struct.M = type { ptr addrspace(1), ptr addrspace(2) }
++define void @dtr_dead_2d(ptr addrspace(2) %m, ptr addrspace(1) %out, i32 %gid) {
++entry:
++  %pt = getelementptr inbounds %struct.M, ptr addrspace(2) %m, i64 0, i32 0
++  %t = load ptr addrspace(1), ptr addrspace(2) %pt, align 8
++  %ps = getelementptr inbounds %struct.M, ptr addrspace(2) %m, i64 0, i32 1
++  %s = load ptr addrspace(2), ptr addrspace(2) %ps, align 8
++  %flat = call { <4 x half>, i8 } @air.sample_texture_2d.v4f16(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x float> <float 0.5, float 0.5>, i1 false, <2 x i32> zeroinitializer, i1 true, float 0.0, float 0.0, i32 0)
++  %fx = extractvalue { <4 x half>, i8 } %flat, 0
++  br i1 true, label %cube, label %join
++cube:
++  %t2 = load ptr addrspace(1), ptr addrspace(2) %pt, align 8
++  %c = call { <4 x half>, i8 } @air.sample_texture_cube.v4f16(ptr addrspace(1) %t2, ptr addrspace(2) %s, <3 x float> <float 1.0, float 0.0, float 0.0>, i1 true, float 0.0, float 0.0, i32 0)
++  %cx = extractvalue { <4 x half>, i8 } %c, 0
++  br label %join
++join:
++  %v = phi <4 x half> [ %cx, %cube ], [ %fx, %entry ]
++  %o = getelementptr inbounds <4 x half>, ptr addrspace(1) %out, i32 %gid
++  store <4 x half> %v, ptr addrspace(1) %o, align 8
++  ret void
++}
++define void @dtr_both_live(ptr addrspace(2) %m, ptr addrspace(1) %out, i32 %gid) {
++entry:
++  %pt = getelementptr inbounds %struct.M, ptr addrspace(2) %m, i64 0, i32 0
++  %t = load ptr addrspace(1), ptr addrspace(2) %pt, align 8
++  %ps = getelementptr inbounds %struct.M, ptr addrspace(2) %m, i64 0, i32 1
++  %s = load ptr addrspace(2), ptr addrspace(2) %ps, align 8
++  %flat = call { <4 x half>, i8 } @air.sample_texture_2d.v4f16(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x float> <float 0.5, float 0.5>, i1 false, <2 x i32> zeroinitializer, i1 true, float 0.0, float 0.0, i32 0)
++  %fx = extractvalue { <4 x half>, i8 } %flat, 0
++  br i1 true, label %cube, label %join
++cube:
++  %t2 = load ptr addrspace(1), ptr addrspace(2) %pt, align 8
++  %c = call { <4 x half>, i8 } @air.sample_texture_cube.v4f16(ptr addrspace(1) %t2, ptr addrspace(2) %s, <3 x float> <float 1.0, float 0.0, float 0.0>, i1 true, float 0.0, float 0.0, i32 0)
++  %cx = extractvalue { <4 x half>, i8 } %c, 0
++  br label %join
++join:
++  %v = phi <4 x half> [ %cx, %cube ], [ %fx, %entry ]
++  %sum = fadd <4 x half> %v, %fx
++  %o = getelementptr inbounds <4 x half>, ptr addrspace(1) %out, i32 %gid
++  store <4 x half> %sum, ptr addrspace(1) %o, align 8
++  ret void
++}
++declare { <4 x half>, i8 } @air.sample_texture_2d.v4f16(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
++declare { <4 x half>, i8 } @air.sample_texture_cube.v4f16(ptr addrspace(1), ptr addrspace(2), <3 x float>, i1, float, float, i32)
++!air.kernel = !{!0, !10}
++!air.version = !{!11}
++!air.language_version = !{!12}
++!0 = !{ptr @dtr_dead_2d, !1, !2}
++!1 = !{}
++!2 = !{!3, !8, !9}
++!3 = !{i32 0, !"air.indirect_buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !4, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"M", !"air.arg_name", !"m"}
++!4 = !{i32 0, i32 8, i32 0, !"texture2d<half, sample>", !"t", !"air.indirect_argument", !5, i32 8, i32 8, i32 0, !"sampler", !"s", !"air.indirect_argument", !6}
++!5 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<half, sample>", !"air.arg_name", !"t"}
++!6 = !{i32 1, !"air.sampler", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}
++!8 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"half4", !"air.arg_name", !"out"}
++!9 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"gid"}
++!10 = !{ptr @dtr_both_live, !1, !2}
++!11 = !{i32 2, i32 8, i32 0}
++!12 = !{!"Metal", i32 4, i32 0, i32 0}
++"#;
++
++/// Whether `e` is only the sampled heap's device gap (a profile without argument-buffer textures).
++fn heap_gap(e: &Error) -> bool {
++    matches!(e, Error::Unsupported(u)
++        if u.feature == Feature::ArgumentBufferTextures && matches!(u.needs, Needs::AnyOf(_)))
++}
++
++/// The 2D sample whose result the folded `phi` no longer takes goes: the kernel compiles and
++/// passes L3 on every profile with the sampled heap, its image heap groups all cubes.
++#[test]
++fn a_dead_2d_sample_leaves_the_member_to_its_cube_sample() {
++    let Some(bc) = assemble("dtr", KERNELS) else {
++        return;
++    };
++    let mut compiled = 0;
++    for (stem, p) in committed_profiles().expect("profiles") {
++        let a = match compile(&bc, "dtr_dead_2d", &p) {
++            Ok(a) => a,
++            Err(e) if heap_gap(&e) => continue,
++            Err(e) => panic!("{stem}: dtr_dead_2d: {e}"),
++        };
++        link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem}: L3: {e}"));
++        let dims: Vec<ImageDim> = a
++            .interface
++            .descriptors
++            .iter()
++            .filter_map(|d| match d.slot.kind {
++                ResourceKind::Heap(HandleClass::Image(c)) => Some(c.dim),
++                _ => None,
++            })
++            .collect();
++        assert!(!dims.is_empty(), "{stem}: no image heap group");
++        assert!(
++            dims.iter().all(|d| *d == ImageDim::Cube),
++            "{stem}: heap groups {dims:?}"
++        );
++        compiled += 1;
++    }
++    assert!(compiled > 0, "no committed profile has the sampled heap");
++}
++
++/// The control: with both results stored, the member is sampled as two shapes, which stays
++/// refused as a texture lowering not implemented.
++#[test]
++fn a_live_2d_sample_beside_the_cube_is_still_refused() {
++    let Some(bc) = assemble("dtr", KERNELS) else {
++        return;
++    };
++    let mut refused = 0;
++    for (stem, p) in committed_profiles().expect("profiles") {
++        match compile(&bc, "dtr_both_live", &p) {
++            Err(e) if heap_gap(&e) => {}
++            Err(Error::Unsupported(u)) => {
++                assert_eq!(
++                    (u.feature, u.needs),
++                    (Feature::Lowering(LowerFamily::Texture), Needs::NotImplemented),
++                    "{stem}"
++                );
++                refused += 1;
++            }
++            Err(e) => panic!("{stem}: dtr_both_live: {e}"),
++            Ok(_) => panic!("{stem}: dtr_both_live compiled"),
++        }
++    }
++    assert!(refused > 0, "no committed profile has the sampled heap");
++}
+diff --git a/crates/metal2vulkan/src/tests/mod.rs b/crates/metal2vulkan/src/tests/mod.rs
+index bd52605..11d49cd 100644
+--- a/crates/metal2vulkan/src/tests/mod.rs
++++ b/crates/metal2vulkan/src/tests/mod.rs
+@@ -40,6 +40,7 @@ mod engine_coverage_loop;
+ mod engine_cross_class;
+ mod engine_dead_fetch;
+ mod engine_dead_reads;
++mod engine_dead_texture_reads;
+ mod engine_debug_info;
+ mod engine_declared_varyings;
+ mod engine_depth_range;

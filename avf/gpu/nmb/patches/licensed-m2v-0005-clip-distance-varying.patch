@@ -1,0 +1,1130 @@
+SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+metal2vulkan translator: on a device without shaderClipDistance (the Galaxy Tab S11's Mali-G925), carry a vertex function's
+clip distances to the pipeline's fragment function as one smooth varying and drop the pixel there, instead of refusing the
+pipeline (applies to metal2vulkan 87a869f after AdrenoMetal bfb49d4's bridge/patches 0001-0014 and 0096 and
+licensed-m2v-0001-0004). On the tablet (gp48) Maps had 66 of its 218 render pipelines refused with Unsupported { ClipDistance,
+needs ShaderClipDistance }: DaVinci's elevatedStrokeWithDistance_vertex and elevatedFill_vertex write [[clip_distance]], and
+every pipeline behind them was refused, which left those parts of the map blank.
+- The vertex function writes up to four distances as a user output (IoRole::ClipDistances { count }, a float to float4 under
+  VaryingKey::clip_distances()) in place of the ClipDistance builtin; more than four are refused as before.
+- A fragment function compiled for that pipeline (LoweringInputs::clip_distance_varying = the count, in its key only when set,
+  the way viewport_index_varying and primitive_id_varying are) reads the varying smooth, perspective-correct and at the pixel
+  center, and at entry, before anything else it does, demotes the invocation to a helper (OpDemoteToHelperInvocation) where any
+  distance is negative: a helper writes no colour, depth, stencil or memory, and keeps its quad's derivatives. A NaN distance
+  keeps the pixel (FOrdLessThan is false for it). The pipeline's fragment function is thus compiled per vertex function where the
+  distances are on (a shared fragment behind a vertex function without them keeps field 0 and its own key), and a fragment
+  function with no inputs of its own or one that writes memory works the same.
+- Refused, as needing shaderClipDistance: a fragment function with [[early_fragment_tests]] (its depth and stencil writes come
+  before any test in the shader); more than four distances; a pipeline that rasterizes without a fragment function (nothing
+  could test them). Refused as needing shaderClipDistance or shaderDemoteToHelperInvocation where the device has neither.
+  A pipeline with rasterization off needs nothing. Link refuses a vertex function that writes the varying behind a fragment
+  function compiled without it (check_clip_distances), and an unmatched input stays UnmatchedVarying.
+- The cost, against the hardware clip: the clipped part of a primitive is rasterized and its fragment shader runs, and a
+  shader that can demote loses early depth/stencil and Mali's forward pixel kill for that pipeline. The test is at the pixel
+  center, not per sample, so with MSAA the edge along the clip plane is all or nothing per pixel. The varying takes one
+  location of the device's budget, packed with the others by link.
+- Cache: cache::SEMANTICS_VERSION 2304 and ARTIFACT_FORMAT_VERSION 596 (codec: IoRole
+  ClipDistances, name-tagged; VaryingKey namespace 11).
+- Tests: pipeline/compile/tests.rs clip_distances_without_the_feature_are_a_varying_the_fragment_tests and
+  one_clip_distance_is_a_one_lane_varying; tests/engine_stage_io.rs now expects stage_io_vertex_clip to compile to the varying
+  without the feature; api_signatures.tsv (two records) and docs/REFUSALS.md (the ClipDistance row) as their generators write
+  them, with only this patch's lines.
+Checked on macOS with the scratch tree: cargo test --lib of the new tests passes (their spirv-val step skipped: no SPIRV-Tools
+here); the full suite fails the same way with and without this patch (spirv-val and metal-as missing on this Mac; golden_hashes
+17831 cells changed under an unchanged key already at 2303; api_signatures and refusal_surface only for the runtime records of
+AdrenoMetal's patches). The metal2vulkan CLI translates DaVinci's two pipelines under a Mali vkjson profile with
+"verified: PASS", the fragment's SPIR-V testing the distances with FOrdLessThan, OpAny and OpDemoteToHelperInvocation.
+
+diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
+index 703d6eb..72cd7ef 100644
+--- a/crates/metal2vulkan/src/cache/codec.rs
++++ b/crates/metal2vulkan/src/cache/codec.rs
+@@ -1162,7 +1162,7 @@ codec_enum! {
+         Attribute { index }, Varying { user, interpolation },
+         Color { attachment, index },
+         ViewportIndex, RenderTargetArrayIndex, PrimitiveVarying { user },
+-        PrimitiveId, MergedCommand,
++        PrimitiveId, MergedCommand, ClipDistances { count },
+     }
+     IoInterpolation { Flat, Smooth { sampling, perspective } }
+     IoSampling { Center, Centroid, Sample, Interpolant { center, centroid, sample } }
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index eb5b46b..8808598 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2303;
++pub const SEMANTICS_VERSION: u32 = 2304;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+@@ -70,7 +70,7 @@ pub const SEMANTICS_VERSION: u32 = 2303;
+ /// re-typed in an encoded type, its `codec` body or its `envelope`. A variant removed while its tag
+ /// stays unused needs no bump: an entry holding it fails to decode, which is a miss. The commit that
+ /// bumps it says what changed; this comment keeps no history.
+-pub const ARTIFACT_FORMAT_VERSION: u32 = 595;
++pub const ARTIFACT_FORMAT_VERSION: u32 = 596;
+ 
+ /// The version of what this crate gives a runtime for the runs of a compiled pipeline, beside the
+ /// compile: the device a run opens and what it enables, the Vulkan and Metal vocabularies a runtime
+diff --git a/crates/metal2vulkan/src/lower/fragment/mod.rs b/crates/metal2vulkan/src/lower/fragment/mod.rs
+index 1dce32d..3185080 100644
+--- a/crates/metal2vulkan/src/lower/fragment/mod.rs
++++ b/crates/metal2vulkan/src/lower/fragment/mod.rs
+@@ -164,6 +164,10 @@ pub struct FragmentPlan {
+     /// The function returns a `[[depth(...)]]` output (`StageIoPlan::depth_clamp`). Inside an
+     /// interlocked body each return records a positive NaN depth as discarded.
+     pub depth_output: bool,
++    /// The function demotes at entry where its clip distances cut the pixel away
++    /// (`StageIoPlan::clip_discard`), so a helper query is `OpIsHelperInvocationEXT`, which a
++    /// demoted invocation answers.
++    pub entry_demote: bool,
+ }
+ 
+ impl FragmentPlan {
+@@ -175,7 +179,7 @@ impl FragmentPlan {
+     /// Some site demotes, so a helper query is `OpIsHelperInvocationEXT`: the `HelperInvocation`
+     /// input need not say a demoted invocation is a helper.
+     fn demotes(&self) -> bool {
+-        self.discards.values().any(|f| *f == DiscardForm::Demote)
++        self.entry_demote || self.discards.values().any(|f| *f == DiscardForm::Demote)
+     }
+ 
+     /// The function reads the `HelperInvocation` input: before a whole-quad exit of predicated
+diff --git a/crates/metal2vulkan/src/lower/stage_io/mod.rs b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+index cc5ee6c..c8deea1 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/mod.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+@@ -178,7 +178,8 @@ use crate::spirv::ir::{
+ };
+ 
+ pub(crate) use plan::{
+-    amplification_count_form, finish_merged, note_device_point_size, view_index_enabled,
++    amplification_count_form, clip_distances_written, finish_merged, note_device_point_size,
++    view_index_enabled,
+ };
+ pub use plan::{DrawBase, Link, Place, Shape};
+ 
+@@ -458,6 +459,20 @@ pub struct StageIoPlan {
+     /// A vertex function compiled under `LoweringInputs::primitive_id_varying` writes the
+     /// primitive ID of each vertex's primitive to its varying ([`PrimitiveIdStore`]).
+     pub primitive_id: Option<PrimitiveIdStore>,
++    /// A fragment function compiled under `LoweringInputs::clip_distance_varying` tests its
++    /// clip distances at entry ([`ClipDiscard`]).
++    pub clip_discard: Option<ClipDiscard>,
++}
++
++/// The clip distances a fragment function compiled under `LoweringInputs::clip_distance_varying`
++/// reads from its `IoRole::ClipDistances` input (the object `object`, `count` lanes): in the
++/// function's first block, before anything else it reads or writes ([`emit_draw_entry`]), the
++/// invocation is demoted to a helper where any lane is negative, as the device's clipper would
++/// have cut the pixel away (licensed-m2v-0005).
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub struct ClipDiscard {
++    pub object: usize,
++    pub count: u32,
+ }
+ 
+ /// How a vertex function compiled under `LoweringInputs::merged_draws` finds the command its
+@@ -1133,6 +1148,11 @@ fn metal_interpolated_constant(
+ /// vertex's search is a loop: the hooks after it emit in its merge block, which dominates every
+ /// block of the body.
+ pub fn emit_draw_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
++    // A pixel its clip distances cut away runs as a helper, before anything else the function
++    // reads or writes.
++    if let Some(c) = cx.plan.families.stage_io.clip_discard {
++        clip_discard(cx, fb, c)?;
++    }
+     // An invocation of a command outside the execution range draws nothing, before anything
+     // else the function reads or writes.
+     if let Some(position) = cx.plan.families.stage_io.indirect_range {
+@@ -2473,6 +2493,31 @@ fn io_elem(mb: &mut ModuleBuilder, numeric: IoNumeric) -> BResult<TypeId> {
+     }
+ }
+ 
++/// Demote the invocation to a helper where any of the clip distances `c` holds is negative: an
++/// ordered comparison with 0, so a NaN distance keeps the pixel ([`ClipDiscard`]).
++fn clip_discard(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: ClipDiscard) -> BResult<()> {
++    let g = global(cx, c.object)?;
++    let p = fb.module().global_value(g)?;
++    let d = fb.load(p, MemAccess::default())?;
++    let lanes = u8::try_from(c.count).map_err(|_| cx.fail("a clip distance varying's width"))?;
++    let form = Form {
++        held: Held::Float(FloatFmt::F32),
++        lanes,
++    };
++    let zero = ops::splat(fb, form, 0)?;
++    let below = fb.binary(BinOp::FOrdLessThan, d, zero)?;
++    let cut = match c.count {
++        1 => below,
++        _ => fb.unary(crate::spirv::ir::UnOp::Any, below)?,
++    };
++    let arm: ArmFn<'_, ()> = Box::new(|fb, _| {
++        fb.demote()?;
++        Ok(ArmEnd::FallThrough(Vec::new()))
++    });
++    fb.if_(&mut (), cut, arm, None)?;
++    Ok(())
++}
++
+ /// Store output part `x` (in its lowered representation, which is the interface type, except a
+ /// `bool`, carried as `uint` 1 or 0, and a 32-bit integer declared `int`, whose bits are stored by
+ /// `OpBitcast`) through `link`.
+@@ -2507,6 +2552,19 @@ fn store(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, link: &Link, x: SVal
+             let p = pointer(cx, fb, link)?;
+             fb.store(p, x, MemAccess::default())
+         }
++        // One element into a one-lane variable (a `float [1]` of clip distances carried as a
++        // varying): the element itself.
++        Place::Spread(1)
++            if matches!(
++                cx.plan.families.stage_io.objects.get(link.object),
++                Some(IoObject::User { components: 1, .. })
++            ) =>
++        {
++            let g = global(cx, link.object)?;
++            let base = fb.module().global_value(g)?;
++            let e = fb.composite_extract(x, &[0])?;
++            fb.store(base, e, MemAccess::default())
++        }
+         Place::Spread(n) => {
+             let g = global(cx, link.object)?;
+             let base = fb.module().global_value(g)?;
+diff --git a/crates/metal2vulkan/src/lower/stage_io/plan.rs b/crates/metal2vulkan/src/lower/stage_io/plan.rs
+index f0c20f1..ddfeb07 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/plan.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/plan.rs
+@@ -1583,6 +1583,133 @@ fn note_extrapolated_read(cx: &mut SelectCx<'_>) {
+         .insert(PrecisionNote::ExtrapolatedInterpolation);
+ }
+ 
++/// How many clip distances the specialized vertex entry `e` writes (`[[clip_distance]]`, an array's
++/// length or 1), 0 for none and for any other stage: what a fragment function behind it reads
++/// from its varying on a device without `shaderClipDistance`
++/// (`LoweringInputs::clip_distance_varying`).
++pub(crate) fn clip_distances_written(e: &crate::air::Entry) -> u32 {
++    if !matches!(e.ep.stage, AirStage::Vertex { .. }) {
++        return 0;
++    }
++    let Some(o) =
++        e.ep.outputs
++            .iter()
++            .find(|o| matches!(o.role, OutputRole::ClipDistance { .. }))
++    else {
++        return 0;
++    };
++    let types = e.module.types();
++    let field = e.module.func(e.func).and_then(|f| match types.get(f.ty) {
++        Some(Type::Function { ret, .. }) => match types.get(*ret) {
++            Some(Type::Struct { fields, .. }) => fields.get(o.field as usize).copied(),
++            Some(Type::Void) | None => None,
++            Some(_) => Some(*ret),
++        },
++        _ => None,
++    });
++    match field.and_then(|t| types.get(t)) {
++        Some(Type::Array { len, .. }) => u32::try_from(*len).unwrap_or(u32::MAX),
++        Some(_) => 1,
++        None => 0,
++    }
++}
++
++/// The most clip distances one varying carries (`IoRole::ClipDistances`): a `float4`.
++const MAX_CLIP_VARYING: u32 = 4;
++
++/// The `float` or `floatN` interface type of `count` clip distances carried as a varying (at most
++/// [`MAX_CLIP_VARYING`], which the callers check).
++fn clip_distance_type(count: u32) -> IoType {
++    IoType {
++        numeric: IoNumeric::Float,
++        components: u8::try_from(count).unwrap_or(u8::MAX),
++        source_bits: 32,
++    }
++}
++
++/// A vertex function's `count` clip distances (elements of AIR type `elem`, stored through
++/// `place`) on a device without `shaderClipDistance`: the smooth varying a fragment function
++/// compiled under `LoweringInputs::clip_distance_varying` tests (`IoRole::ClipDistances`), each
++/// distance a lane, in place of the `ClipDistance` builtin. More than four are refused as needing
++/// `shaderClipDistance`, as before (licensed-m2v-0005).
++fn clip_distance_output(
++    cx: &mut SelectCx<'_>,
++    elem: AirTypeId,
++    count: u32,
++    place: Place,
++) -> Result<Link, Error> {
++    if count > MAX_CLIP_VARYING {
++        return Err(needs(Feature::ClipDistance, VkFeature::ShaderClipDistance));
++    }
++    let f = io_form(cx, elem)?;
++    float_lanes(f, 1)?;
++    let ty = clip_distance_type(count);
++    let key = VaryingKey::clip_distances();
++    let sp = &mut cx.families.stage_io;
++    let deco = IoDecor {
++        packed: true,
++        ..IoDecor::default()
++    };
++    let object = user(sp, key.clone(), IoDir::Output, ty, deco)?;
++    push_var(
++        &mut sp.interface.outputs,
++        IoVariable {
++            key,
++            role: IoRole::ClipDistances { count },
++            ty,
++        },
++    );
++    Ok(Link {
++        object,
++        place,
++        form: f,
++    })
++}
++
++/// The clip distances a fragment function compiled under `LoweringInputs::clip_distance_varying`
++/// reads, smooth, perspective-correct and at the pixel center, and tests at entry
++/// ([`super::ClipDiscard`]): the pixel is demoted to a helper where any is negative. Refused as
++/// needing `shaderClipDistance` in a function with `[[early_fragment_tests]]`, whose depth and
++/// stencil writes come before the test, and as needing it or
++/// `shaderDemoteToHelperInvocation` on a device without the second (licensed-m2v-0005).
++fn clip_distance_input(cx: &mut SelectCx<'_>, early_fragment_tests: bool) -> Result<(), Error> {
++    let count = cx.inputs.clip_distance_varying;
++    if early_fragment_tests || count > MAX_CLIP_VARYING {
++        return Err(needs(Feature::ClipDistance, VkFeature::ShaderClipDistance));
++    }
++    if !cx.profile.fields().fragment.demote_to_helper {
++        return Err(Unsupported::needs_any_of(
++            Feature::ClipDistance,
++            vec![
++                vec![Capability::Feature(VkFeature::ShaderClipDistance)],
++                vec![Capability::Feature(
++                    VkFeature::ShaderDemoteToHelperInvocation,
++                )],
++            ],
++        )
++        .into());
++    }
++    let ty = clip_distance_type(count);
++    let key = VaryingKey::clip_distances();
++    let sp = &mut cx.families.stage_io;
++    let deco = IoDecor {
++        packed: true,
++        ..IoDecor::default()
++    };
++    let object = user(sp, key.clone(), IoDir::Input, ty, deco)?;
++    push_var(
++        &mut sp.interface.inputs,
++        IoVariable {
++            key,
++            role: IoRole::ClipDistances { count },
++            ty,
++        },
++    );
++    sp.clip_discard = Some(super::ClipDiscard { object, count });
++    cx.families.fragment.entry_demote = true;
++    Ok(())
++}
++
+ /// The raw index's flat `uint` variable in direction `dir`: a vertex function's output, or the
+ /// input of a fragment function compiled under `LoweringInputs::viewport_index_varying` or
+ /// `LoweringInputs::render_target_array_index_varying`. Its type is fixed, so a `ushort` index on
+@@ -2361,6 +2488,9 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+             if early_fragment_tests {
+                 sp.modes.push(ExecMode::EarlyFragmentTests);
+             }
++            if cx.inputs.clip_distance_varying != 0 {
++                clip_distance_input(cx, early_fragment_tests)?;
++            }
+         }
+         AirStage::Kernel { .. } | AirStage::Object { .. } | AirStage::Mesh { .. } => {}
+     }
+@@ -2679,9 +2809,6 @@ fn output(cx: &mut SelectCx<'_>, o: &OutputBinding, ty: AirTypeId) -> Result<Lin
+             )
+         }
+         OutputRole::ClipDistance { array_size } if vertex => {
+-            if !frag.clip_distance {
+-                return Err(needs(Feature::ClipDistance, VkFeature::ShaderClipDistance));
+-            }
+             let types = cx.entry.module.types();
+             let (elem, count, place) = match types.get(ty) {
+                 Some(Type::Array { elem, len }) => {
+@@ -2693,6 +2820,15 @@ fn output(cx: &mut SelectCx<'_>, o: &OutputBinding, ty: AirTypeId) -> Result<Lin
+             if array_size.is_some_and(|a| a != count) || count == 0 {
+                 return Err(cx.invariant("a clip distance array of another size"));
+             }
++            // Without the builtin the distances are a varying the fragment function tests
++            // (licensed-m2v-0005).
++            if !frag.clip_distance {
++                let place = match place {
++                    Place::Element0 => Place::Whole,
++                    other => other,
++                };
++                return clip_distance_output(cx, elem, count, place);
++            }
+             if count > limits.max_clip_distances {
+                 return Err(limit(
+                     Feature::ClipDistance,
+diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
+index c508e75..7291f80 100644
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -208,6 +208,10 @@ pub struct RawIndices {
+     pub layer: bool,
+     /// The primitive ID (`IoRole::PrimitiveId`).
+     pub primitive_id: bool,
++    /// How many `[[clip_distance]]` values the vertex function writes (0 for none), which it
++    /// writes to a varying a fragment function tests on a device without `shaderClipDistance`
++    /// (`IoRole::ClipDistances`, `LoweringInputs::clip_distance_varying`).
++    pub clip_distances: u32,
+ }
+ 
+ impl<'a> InputsFrom<'a> {
+@@ -1594,6 +1598,7 @@ fn raw_indices_written(spec: &air::Entry, inputs: &LowerInputs) -> RawIndices {
+         layer: writes(|r| matches!(r, OutputRole::RenderTargetArrayIndex)),
+         primitive_id: inputs.primitive_id_varying
+             && matches!(spec.ep.stage, AbiStage::Vertex { .. }),
++        clip_distances: crate::lower::stage_io::clip_distances_written(spec),
+     }
+ }
+ 
+@@ -1612,6 +1617,10 @@ fn varyings_read<'a>(
+             VaryingKey::render_target_array_index(),
+         ),
+         (inputs.primitive_id_varying, VaryingKey::primitive_id()),
++        (
++            inputs.clip_distance_varying != 0,
++            VaryingKey::clip_distances(),
++        ),
+     ];
+     spec.ep
+         .params
+@@ -1635,9 +1644,17 @@ fn raw_indices_read(spec: &air::Entry) -> RawIndices {
+         viewport: reads(Builtin::ViewportArrayIndex),
+         layer: reads(Builtin::RenderTargetArrayIndex),
+         primitive_id: reads(Builtin::PrimitiveId),
++        clip_distances: 0,
+     }
+ }
+ 
++/// Whether a vertex function compiled for `p` writes its clip distances to a varying its fragment
++/// function tests (`IoRole::ClipDistances`): `p` does not enable `shaderClipDistance`
++/// (licensed-m2v-0005).
++pub(crate) fn clip_distance_varying_on(p: &DeviceProfile) -> bool {
++    !p.fields().fragment.clip_distance
++}
++
+ /// Whether a fragment function compiled for `p` reads `[[primitive_id]]` from a varying
+ /// (`IoRole::PrimitiveId`): `p` enables none of the features that let a fragment stage declare
+ /// `PrimitiveId` (`geometryShader`, `tessellationShader`).
+@@ -2686,6 +2703,11 @@ fn lower_inputs(
+             // fragment function reads the varying without the field.
+             out.primitive_id_varying =
+                 written.primitive_id && read.primitive_id && !primitive_id_varying_on(p);
++            // Behind a vertex function that writes clip distances, on a device that cannot
++            // declare them: the function tests them itself.
++            if clip_distance_varying_on(p) {
++                out.clip_distance_varying = written.clip_distances;
++            }
+             out.primitive_varyings = varyings_read(spec, &out)
+                 .filter(|k| primitive.contains(k))
+                 .collect();
+diff --git a/crates/metal2vulkan/src/pipeline/compile/api.rs b/crates/metal2vulkan/src/pipeline/compile/api.rs
+index 717c526..a2d094c 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/api.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/api.rs
+@@ -27,8 +27,8 @@ use crate::cache::VariantKey;
+ use crate::device::requirements::{Requirements, VkExtension, VkFeature, VkLimit};
+ use crate::device::{mechanism, Device, DeviceProfile};
+ use crate::error::{
+-    ComputePipelineProblem, DescriptorError, Error, Feature, InternalError, InternalKind,
+-    MeshPipelineProblem, MetalAnswer, RuntimeInput, Unsupported,
++    Capability, ComputePipelineProblem, DescriptorError, Error, Feature, InternalError,
++    InternalKind, MeshPipelineProblem, MetalAnswer, RuntimeInput, Unsupported,
+ };
+ use crate::library::{CompiledFunction, FunctionArtifact, FunctionCompileKey};
+ use crate::lower::select::LowerInputs;
+@@ -785,6 +785,15 @@ impl Device {
+             ..pass()
+         };
+         let written = raw_indices_written(vertex.artifact());
++        // Clip distances carried as a varying need a fragment function to test them where the
++        // pipeline rasterizes (licensed-m2v-0005).
++        if written.clip_distances != 0 && d.fragment.is_none() && d.rasterization_enabled {
++            return Err(Unsupported::needs(
++                Feature::ClipDistance,
++                Capability::Feature(VkFeature::ShaderClipDistance),
++            )
++            .into());
++        }
+         let varyings = varyings_written(vertex.artifact());
+         let uniform = uniform_written(vertex.artifact());
+         let fragment = match &d.fragment {
+@@ -1593,9 +1602,24 @@ fn raw_indices_written(a: &FunctionArtifact) -> RawIndices {
+         viewport: writes(IoRole::ViewportIndex),
+         layer: writes(IoRole::RenderTargetArrayIndex),
+         primitive_id: writes(IoRole::PrimitiveId),
++        clip_distances: clip_distance_varying_written(a),
+     }
+ }
+ 
++/// The lanes of the clip distance varying vertex function `a` writes (`IoRole::ClipDistances`),
++/// 0 for none.
++fn clip_distance_varying_written(a: &FunctionArtifact) -> u32 {
++    a.interface
++        .io
++        .outputs
++        .iter()
++        .find_map(|o| match o.role {
++            IoRole::ClipDistances { count } if a.interface.stage == Stage::Vertex => Some(count),
++            _ => None,
++        })
++        .unwrap_or(0)
++}
++
+ /// The varyings mesh function `a` writes per primitive (`LoweringInputs::primitive_varyings`): its
+ /// primitive data and its raw render target slice and viewport indices.
+ fn primitive_varyings_written(a: &FunctionArtifact) -> std::collections::BTreeSet<VaryingKey> {
+diff --git a/crates/metal2vulkan/src/pipeline/compile/key.rs b/crates/metal2vulkan/src/pipeline/compile/key.rs
+index 1fb101f..8ae1998 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/key.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/key.rs
+@@ -301,6 +301,11 @@ pub fn function_key(
+     if inputs.primitive_id_varying {
+         h.bytes(b"primitive-id-varying");
+     }
++    // Appended only when set, with its lane count.
++    if inputs.clip_distance_varying != 0 {
++        h.bytes(b"clip-distance-varying")
++            .u64(u64::from(inputs.clip_distance_varying));
++    }
+     // Appended only when set, with its index type.
+     if let Some(ty) = inputs.primitive_id_indices {
+         h.bytes(b"primitive-id-indices").u64(u64::from(ty.as_raw()));
+diff --git a/crates/metal2vulkan/src/pipeline/compile/tests.rs b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+index 4cbc23f..12df803 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+@@ -657,6 +657,7 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
+                 .replace(", call_threadgroups: false", "")
+                 .replace(", render_target_array_index_varying: false", "")
+                 .replace(", primitive_id_varying: false", "")
++                .replace(", clip_distance_varying: 0", "")
+                 .replace(", primitive_id_indices: None", "")
+                 .replace(", quad_primitive_ids: false", "")
+                 .replace(", private_list: false", "")
+@@ -3280,3 +3281,327 @@ fn a_fragment_reads_the_viewport_index_its_vertex_function_wrote() {
+         );
+     }
+ }
++
++/// On a device without `shaderClipDistance` (licensed-m2v-0005), a vertex function's clip
++/// distances are one smooth varying (`IoRole::ClipDistances`) in place of the builtin, and its
++/// pipeline's fragment function compiles under `clip_distance_varying` with their count, reads
++/// the varying, and demotes at entry, before any memory write, where one is negative. A fragment
++/// function with no inputs of its own takes the input too; one shared by a vertex function
++/// without clip distances keeps its own key there. Refused as needing `shaderClipDistance`: an
++/// `[[early_fragment_tests]]` fragment function behind the varying, a rasterizing pipeline
++/// without a fragment function, a fragment function compiled without the field, and more than
++/// four distances; a fragment function compiled with it behind a vertex function that writes no
++/// varying is an unmatched varying. A pipeline that does not rasterize needs no fragment
++/// function. On a device with the feature nothing changes. Every module passes L3.
++#[test]
++fn clip_distances_without_the_feature_are_a_varying_the_fragment_tests() {
++    use crate::device::requirements::VkFeature;
++    use crate::error::{Capability, Unsupported};
++    use crate::pipeline::stage_io::{IoRole, StageBuiltin};
++    use crate::pipeline::sym::VaryingKey;
++    use crate::spv::Op;
++    let (Some(io), Some(colors), Some(never), Some(fan)) = (
++        fixture("stage_io"),
++        fixture("ncw_constant_colors"),
++        fixture("cfb_depth_never"),
++        fixture("fan_clip_distances"),
++    ) else {
++        return;
++    };
++    let libs = [io, colors, never, fan].map(|bc| Library::from_air(&bc).expect("library"));
++    let function = |name: &str| {
++        let f = libs
++            .iter()
++            .find_map(|l| l.function(name).ok())
++            .unwrap_or_else(|| panic!("{name}"));
++        FunctionDescriptor::new(f)
++    };
++    let mut desc = description("runtime-floor");
++    desc.features.remove(&VkFeature::ShaderClipDistance);
++    let dev = Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES).expect("device");
++    let budget = Budget::standard();
++    let pipeline = |vertex: StageSource, fragment: Option<StageSource>| {
++        let mut d = RenderPipelineDescriptor::new(vertex);
++        d.fragment = fragment;
++        d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(
++            metal::PixelFormat::RGBA8Unorm,
++        ));
++        d
++    };
++    let named = |name: &str| StageSource::Function(function(name));
++    let refused = |e: Option<Error>| match e {
++        Some(Error::Unsupported(u)) => {
++            u.feature == Feature::ClipDistance
++                && u.needs
++                    == Unsupported::needs(
++                        Feature::ClipDistance,
++                        Capability::Feature(VkFeature::ShaderClipDistance),
++                    )
++                    .needs
++        }
++        _ => false,
++    };
++    // The first index of `op` among a module's instructions.
++    let first = |words: &[u32], op: Op| {
++        let (mut i, mut n) = (5, 0);
++        while i < words.len() {
++            if words[i] & 0xFFFF == op as u32 {
++                return Some(n);
++            }
++            i += (words[i] >> 16).max(1) as usize;
++            n += 1;
++        }
++        None
++    };
++
++    // The vertex function: no builtin, a varying of two lanes.
++    let vertex = dev
++        .compile_function(
++            &function("stage_io_vertex_clip"),
++            &LoweringInputs::new(),
++            &budget,
++        )
++        .expect("vertex");
++    let io = &vertex.artifact().interface.io;
++    assert!(!io
++        .builtins
++        .iter()
++        .any(|b| matches!(b, StageBuiltin::ClipDistance { .. })));
++    let clip: Vec<_> = io
++        .outputs
++        .iter()
++        .filter(|v| matches!(v.role, IoRole::ClipDistances { .. }))
++        .collect();
++    assert_eq!(clip.len(), 1);
++    assert_eq!(clip[0].role, IoRole::ClipDistances { count: 2 });
++    assert_eq!(clip[0].key, VaryingKey::clip_distances());
++
++    // A fragment function with no inputs, and one that writes memory: each reads the varying
++    // under the field and demotes before anything else.
++    for fragment in ["ncw_constant_float", "cfb_dn_count"] {
++        let d = pipeline(named("stage_io_vertex_clip"), Some(named(fragment)));
++        let keys = dev.render_pipeline_key(&d, &budget).expect("keys");
++        let inputs = keys.fragment_inputs.clone().expect("fragment inputs");
++        assert_eq!(inputs.clip_distance_varying, 2, "{fragment}");
++        let pipe = dev.compile_render_pipeline(&d, &budget).expect(fragment);
++        assert_eq!(pipe.key, keys.pipeline);
++        for s in &pipe.stages {
++            l3(&s.spirv, &pipe.requirements, &dev);
++        }
++        let frag = pipe
++            .stages
++            .iter()
++            .find(|s| s.stage == vk::ShaderStage::FRAGMENT)
++            .expect("fragment stage");
++        let demote = first(&frag.spirv, Op::DemoteToHelperInvocation).expect("demote");
++        if let Some(atomic) = first(&frag.spirv, Op::AtomicIAdd) {
++            assert!(
++                demote < atomic,
++                "{fragment}: the demote follows a memory write"
++            );
++        }
++        let compiled = dev
++            .compile_function(&function(fragment), &inputs, &budget)
++            .expect("fragment");
++        assert_eq!(Some(*compiled.key()), keys.fragment);
++        assert!(compiled
++            .artifact()
++            .interface
++            .io
++            .inputs
++            .iter()
++            .any(|v| v.role == IoRole::ClipDistances { count: 2 }));
++    }
++
++    // Shared with a vertex function that writes no clip distances: compiled without the field.
++    let plain = dev
++        .render_pipeline_key(
++            &pipeline(
++                named("stage_io_vertex_position"),
++                Some(named("ncw_constant_float")),
++            ),
++            &budget,
++        )
++        .expect("keys");
++    let clipped = dev
++        .render_pipeline_key(
++            &pipeline(
++                named("stage_io_vertex_clip"),
++                Some(named("ncw_constant_float")),
++            ),
++            &budget,
++        )
++        .expect("keys");
++    let plain_inputs = plain.fragment_inputs.clone().expect("fragment inputs");
++    assert_eq!(plain_inputs.clip_distance_varying, 0);
++    assert_ne!(plain.fragment, clipped.fragment);
++
++    // Early fragment tests, no fragment function while rasterizing, and six distances: refused.
++    for d in [
++        pipeline(
++            named("stage_io_vertex_clip"),
++            Some(named("cfb_dn_red_early")),
++        ),
++        pipeline(named("stage_io_vertex_clip"), None),
++        pipeline(
++            named("fan_clip_triangle"),
++            Some(named("ncw_constant_float")),
++        ),
++    ] {
++        assert!(refused(dev.compile_render_pipeline(&d, &budget).err()));
++    }
++    // Rasterization off: no fragment function needed.
++    let mut off = pipeline(named("stage_io_vertex_clip"), None);
++    off.rasterization_enabled = false;
++    dev.compile_render_pipeline(&off, &budget)
++        .expect("a pipeline that does not rasterize");
++
++    // Compiled for the other kind of vertex function: refused, never a wrong draw.
++    let without = dev
++        .compile_function(
++            &function("ncw_constant_float"),
++            &LoweringInputs::new(),
++            &budget,
++        )
++        .expect("fragment");
++    let under = dev
++        .compile_function(
++            &function("ncw_constant_float"),
++            &clipped.fragment_inputs.clone().expect("inputs"),
++            &budget,
++        )
++        .expect("fragment");
++    assert!(refused(
++        dev.compile_render_pipeline(
++            &pipeline(
++                named("stage_io_vertex_clip"),
++                Some(StageSource::Compiled(without))
++            ),
++            &budget
++        )
++        .err()
++    ));
++    assert_eq!(
++        dev.compile_render_pipeline(
++            &pipeline(
++                named("stage_io_vertex_position"),
++                Some(StageSource::Compiled(under))
++            ),
++            &budget
++        )
++        .err(),
++        Some(Unsupported::not_representable(Feature::UnmatchedVarying).into())
++    );
++
++    // With the feature: the builtin, and the fragment function's key as before.
++    let floor = device("runtime-floor");
++    let d = pipeline(
++        named("stage_io_vertex_clip"),
++        Some(named("ncw_constant_float")),
++    );
++    let keys = floor.render_pipeline_key(&d, &budget).expect("keys");
++    assert_eq!(
++        keys.fragment_inputs
++            .expect("fragment inputs")
++            .clip_distance_varying,
++        0
++    );
++    let pipe = floor
++        .compile_render_pipeline(&d, &budget)
++        .expect("pipeline");
++    for s in &pipe.stages {
++        assert_eq!(
++            crate::pipeline::testing::count_op(&s.spirv, Op::DemoteToHelperInvocation),
++            0
++        );
++    }
++}
++
++/// One clip distance on a device without `shaderClipDistance` (licensed-m2v-0005), written as a
++/// `float [1]` or as a plain `float`, is a one-lane varying: `stage_io_vertex_clip` rewritten so
++/// (its second distance dropped), behind a fragment function with no inputs, which compiles
++/// under `clip_distance_varying` 1 and tests the lane alone (no `OpAny`). Every module passes L3.
++#[test]
++fn one_clip_distance_is_a_one_lane_varying() {
++    use crate::device::requirements::VkFeature;
++    use crate::pipeline::stage_io::IoRole;
++    use crate::spv::Op;
++    let (Ok(text), Some(colors)) = (
++        std::fs::read_to_string(engine_dir().join("stage_io.ll")),
++        fixture("ncw_constant_colors"),
++    ) else {
++        return;
++    };
++    let pair = "<{ <4 x float>, [2 x float] }> @stage_io_vertex_clip";
++    let array = text
++        .replace(pair, "<{ <4 x float>, [1 x float] }> @stage_io_vertex_clip")
++        .replace(
++            "  %6 = insertvalue [2 x float] poison, float %4, 0\n  %7 = insertvalue [2 x float] %6, float %5, 1\n  %8 = insertvalue <{ <4 x float>, [2 x float] }> undef, <4 x float> %3, 0\n  %9 = insertvalue <{ <4 x float>, [2 x float] }> %8, [2 x float] %7, 1\n  ret <{ <4 x float>, [2 x float] }> %9",
++            "  %6 = insertvalue [1 x float] poison, float %4, 0\n  %8 = insertvalue <{ <4 x float>, [1 x float] }> undef, <4 x float> %3, 0\n  %9 = insertvalue <{ <4 x float>, [1 x float] }> %8, [1 x float] %6, 1\n  ret <{ <4 x float>, [1 x float] }> %9",
++        )
++        .replace(
++            "!\"air.clip_distance_array_size\", i32 2",
++            "!\"air.clip_distance_array_size\", i32 1",
++        );
++    let scalar = text
++        .replace(pair, "<{ <4 x float>, float }> @stage_io_vertex_clip")
++        .replace(
++            "  %6 = insertvalue [2 x float] poison, float %4, 0\n  %7 = insertvalue [2 x float] %6, float %5, 1\n  %8 = insertvalue <{ <4 x float>, [2 x float] }> undef, <4 x float> %3, 0\n  %9 = insertvalue <{ <4 x float>, [2 x float] }> %8, [2 x float] %7, 1\n  ret <{ <4 x float>, [2 x float] }> %9",
++            "  %8 = insertvalue <{ <4 x float>, float }> undef, <4 x float> %3, 0\n  %9 = insertvalue <{ <4 x float>, float }> %8, float %4, 1\n  ret <{ <4 x float>, float }> %9",
++        )
++        .replace("!\"air.clip_distance_array_size\", i32 2, ", "");
++    assert_ne!(array, text, "the clip vertex function was not found");
++    assert_ne!(scalar, text, "the clip vertex function was not found");
++    let colors = Library::from_air(&colors).expect("library");
++    let mut desc = description("runtime-floor");
++    desc.features.remove(&VkFeature::ShaderClipDistance);
++    let dev = Device::from_queries(desc, DevicePolicy::RESIDENT_TABLES).expect("device");
++    let budget = Budget::standard();
++    for (form, text) in [("float [1]", array), ("float", scalar)] {
++        let bc = match crate::pipeline::testing::llvm_assemble_text(&text) {
++            Ok(bc) => bc,
++            Err(AssembleError::Missing(why)) => {
++                eprintln!("SKIPPED: {why}");
++                return;
++            }
++            Err(AssembleError::Rejected(why)) => panic!("{form}: llvm-as: {why}"),
++        };
++        let lib = Library::from_air(&bc).expect("library");
++        let vertex = FunctionDescriptor::new(lib.function("stage_io_vertex_clip").expect("vertex"));
++        let fragment =
++            FunctionDescriptor::new(colors.function("ncw_constant_float").expect("fragment"));
++        let mut d = RenderPipelineDescriptor::new(StageSource::Function(vertex.clone()));
++        d.fragment = Some(StageSource::Function(fragment));
++        d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(
++            metal::PixelFormat::RGBA8Unorm,
++        ));
++        let v = dev
++            .compile_function(&vertex, &LoweringInputs::new(), &budget)
++            .expect(form);
++        assert!(v
++            .artifact()
++            .interface
++            .io
++            .outputs
++            .iter()
++            .any(|o| o.role == IoRole::ClipDistances { count: 1 }));
++        let keys = dev.render_pipeline_key(&d, &budget).expect(form);
++        assert_eq!(
++            keys.fragment_inputs
++                .expect("fragment inputs")
++                .clip_distance_varying,
++            1,
++            "{form}"
++        );
++        let pipe = dev.compile_render_pipeline(&d, &budget).expect(form);
++        for s in &pipe.stages {
++            l3(&s.spirv, &pipe.requirements, &dev);
++            if s.stage == vk::ShaderStage::FRAGMENT {
++                let count = |op| crate::pipeline::testing::count_op(&s.spirv, op);
++                assert_eq!(count(Op::DemoteToHelperInvocation), 1, "{form}");
++                assert_eq!(count(Op::Any), 0, "{form}");
++                assert_eq!(count(Op::FOrdLessThan), 1, "{form}");
++            }
++        }
++    }
++}
+diff --git a/crates/metal2vulkan/src/pipeline/link/band.rs b/crates/metal2vulkan/src/pipeline/link/band.rs
+index 1d03ce0..255dce8 100644
+--- a/crates/metal2vulkan/src/pipeline/link/band.rs
++++ b/crates/metal2vulkan/src/pipeline/link/band.rs
+@@ -293,7 +293,7 @@ pub fn plan(
+                         IoRole::Varying {
+                             interpolation: Some(Interpolation::Smooth { .. }),
+                             ..
+-                        }
++                        } | IoRole::ClipDistances { .. }
+                     )
+                 });
+             BandVarying {
+diff --git a/crates/metal2vulkan/src/pipeline/link/varyings.rs b/crates/metal2vulkan/src/pipeline/link/varyings.rs
+index e75ed16..afa6d7f 100644
+--- a/crates/metal2vulkan/src/pipeline/link/varyings.rs
++++ b/crates/metal2vulkan/src/pipeline/link/varyings.rs
+@@ -26,6 +26,14 @@
+ //!   `PrimitiveId` behind a vertex function that writes the varying). A mesh function writes none,
+ //!   so a mesh render pipeline whose fragment function reads it is refused as needing
+ //!   `geometryShader` or `tessellationShader`.
++//! - **Clip distances as a varying** (`IoRole::ClipDistances`, licensed-m2v-0005): on a device
++//!   without `shaderClipDistance` a vertex function writes its `[[clip_distance]]` values to one
++//!   smooth `float` varying of its own key, and a fragment function compiled under
++//!   `LoweringInputs::clip_distance_varying` reads it with the same lane count and drops the pixels
++//!   it cuts away. A fragment function compiled without the field behind such a vertex function
++//!   would draw what Metal clips: refused as needing `shaderClipDistance`; one compiled with it
++//!   behind a vertex function that writes no such varying (or another count) is
++//!   `UnmatchedVarying`, as any unwritten input is.
+ //! - **Mesh outputs**, per vertex and per primitive alike, are numbered densely in output order,
+ //!   one location each at component 0, within `maxMeshOutputComponents / 4` locations. In a mesh render pipeline each fragment input takes the
+ //!   number of the mesh output of its key and type (`UnmatchedVarying` without one), below
+@@ -132,6 +140,7 @@ fn check_roles(stage: Stage, io: &StageIo) -> Result<(), Error> {
+                             | IoRole::RenderTargetArrayIndex
+                             | IoRole::PrimitiveId
+                             | IoRole::MergedCommand
++                            | IoRole::ClipDistances { .. }
+                     )
+                 })
+         }
+@@ -147,6 +156,7 @@ fn check_roles(stage: Stage, io: &StageIo) -> Result<(), Error> {
+                             | IoRole::RenderTargetArrayIndex
+                             | IoRole::PrimitiveId
+                             | IoRole::MergedCommand
++                            | IoRole::ClipDistances { .. }
+                     )
+                 })
+                 && io
+@@ -190,6 +200,25 @@ fn check_raw_indices(v: &StageIo, f: &StageIo) -> Result<(), Error> {
+     Ok(())
+ }
+ 
++/// A vertex function that writes its clip distances to a varying (`IoRole::ClipDistances`) is
++/// followed by a fragment function that tests them, compiled under
++/// `LoweringInputs::clip_distance_varying`: otherwise the pipeline would draw the pixels Metal
++/// clips, so it is refused as needing `shaderClipDistance` (see the module docs).
++fn check_clip_distances(v: &StageIo, f: &StageIo) -> Result<(), Error> {
++    let role = |list: &[crate::pipeline::stage_io::IoVariable]| {
++        list.iter()
++            .any(|x| matches!(x.role, IoRole::ClipDistances { .. }))
++    };
++    if role(&v.outputs) && !role(&f.inputs) {
++        return Err(Unsupported::needs(
++            Feature::ClipDistance,
++            Capability::Feature(crate::device::requirements::VkFeature::ShaderClipDistance),
++        )
++        .into());
++    }
++    Ok(())
++}
++
+ /// The fragment function reads `[[primitive_id]]` from its varying (`IoRole::PrimitiveId`)
+ /// exactly where the vertex function `vertex` writes it (see the module docs): a vertex function
+ /// compiled without `LoweringInputs::primitive_id_varying` behind one that reads it, and one that
+@@ -343,6 +372,9 @@ pub fn assign(stages: &[&FunctionArtifact], p: &DeviceProfile) -> Result<Locatio
+         }
+         check_primitive_inputs(mesh, f)?;
+         check_primitive_id(mesh, vertex, f)?;
++        if let Some(v) = vertex {
++            check_clip_distances(v, f)?;
++        }
+     }
+     let l = &p.fields().limits;
+     let mut table = Locations::new();
+@@ -436,6 +468,11 @@ fn varyings<'a>(
+         | IoRole::RenderTargetArrayIndex
+         | IoRole::PrimitiveId
+         | IoRole::MergedCommand => Some(Interpolation::Flat),
++        // Read smooth, perspective-correct, at the pixel center.
++        IoRole::ClipDistances { .. } => Some(Interpolation::Smooth {
++            sampling: crate::pipeline::stage_io::Sampling::Center,
++            perspective: true,
++        }),
+         IoRole::Attribute { .. } | IoRole::Color { .. } | IoRole::PrimitiveVarying { .. } => None,
+     };
+     let reads: BTreeMap<&VaryingKey, (IoType, Option<Interpolation>)> = fragment
+diff --git a/crates/metal2vulkan/src/pipeline/lower_inputs.rs b/crates/metal2vulkan/src/pipeline/lower_inputs.rs
+index c670db5..9af75c9 100644
+--- a/crates/metal2vulkan/src/pipeline/lower_inputs.rs
++++ b/crates/metal2vulkan/src/pipeline/lower_inputs.rs
+@@ -258,6 +258,21 @@ pub struct LoweringInputs {
+     /// `NeedsInput(PrimitiveId)`. Any other function compiles as without it.
+     #[cfg_attr(feature = "serde", serde(default))]
+     pub primitive_id_varying: bool,
++    /// The function's render pipeline carries Metal's `[[clip_distance]]` values from its vertex
++    /// function to its fragment function through one smooth `float` varying of this many lanes
++    /// (`IoRole::ClipDistances`, 1 to 4), on a device without `shaderClipDistance`; 0 when it does
++    /// not. A vertex function on such a device writes its clip distances there whatever its inputs
++    /// say. Under this field a fragment function reads the varying perspective-correct at the pixel
++    /// center and demotes to a helper at entry where any lane is negative (an ordered comparison: a
++    /// NaN lane drops nothing), before its body runs, so the pixel writes nothing, as one the
++    /// device clipped away. A function with `[[early_fragment_tests]]` is refused under it as
++    /// needing `shaderClipDistance`: its depth and stencil writes would land for the pixels it
++    /// drops. `Device::compile_render_pipeline` sets it for a `Function` fragment stage behind a
++    /// vertex function that writes the varying; link refuses a fragment function compiled without
++    /// it behind such a vertex function, and the pipeline is refused without a fragment function
++    /// while it rasterizes. Any other function compiles as without it.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub clip_distance_varying: u32,
+     /// Under `primitive_id_varying`, the de-indexed form of an indexed draw of this index type
+     /// (`VariantKey::primitive_id_indices`): the draw runs `index count` vertices from vertex 0
+     /// without indices, so its stream position `p = VertexIndex` is the position the primitive
+diff --git a/crates/metal2vulkan/src/pipeline/stage_io.rs b/crates/metal2vulkan/src/pipeline/stage_io.rs
+index a9b2fe2..a34805e 100644
+--- a/crates/metal2vulkan/src/pipeline/stage_io.rs
++++ b/crates/metal2vulkan/src/pipeline/stage_io.rs
+@@ -25,12 +25,16 @@
+ //! - [`IoRole::MergedCommand`]: the command a merged draw's vertex runs, carried to its fragment
+ //!   function, which reads that command's slot table. A flat `uint` varying for link, one key
+ //!   ([`VaryingKey::merged_command`]) on both sides.
++//! - [`IoRole::ClipDistances`]: the `[[clip_distance]]` values a vertex function writes on a
++//!   device without `shaderClipDistance`, carried to the fragment function, which drops a pixel
++//!   any of them is negative at. A smooth `float` varying for link, one key
++//!   ([`VaryingKey::clip_distances`]) on both sides.
+ //!
+ //! The roles live in disjoint key namespaces ([`VaryingKey::user`], [`VaryingKey::attribute`],
+ //! [`VaryingKey::color`], [`VaryingKey::viewport_index`],
+ //! [`VaryingKey::render_target_array_index`],
+ //! [`VaryingKey::primitive_id`],
+-//! [`VaryingKey::merged_command`]): the key bytes start with a
++//! [`VaryingKey::merged_command`], [`VaryingKey::clip_distances`]): the key bytes start with a
+ //! namespace tag, so no AIR user key can collide with another role's key. Keys stay opaque to
+ //! link; it reads the role here, never the bytes.
+ //!
+@@ -63,6 +67,7 @@ const VIEWPORT_INDEX: u8 = 3;
+ const RENDER_TARGET_ARRAY_INDEX: u8 = 4;
+ const PRIMITIVE_ID: u8 = 9;
+ const MERGED_COMMAND: u8 = 10;
++const CLIP_DISTANCES: u8 = 11;
+ 
+ impl VaryingKey {
+     /// The key of the user varying with AIR user key `k` (vertex output and fragment input).
+@@ -111,6 +116,12 @@ impl VaryingKey {
+     pub fn merged_command() -> VaryingKey {
+         VaryingKey(AirUserKey(vec![MERGED_COMMAND].into()))
+     }
++
++    /// The key of the clip distances a vertex function writes as a varying and a fragment
++    /// function tests (`IoRole::ClipDistances`).
++    pub fn clip_distances() -> VaryingKey {
++        VaryingKey(AirUserKey(vec![CLIP_DISTANCES].into()))
++    }
+ }
+ 
+ /// The stage-IO interface of one function (empty for kernels).
+@@ -698,11 +709,23 @@ pub enum IoRole {
+     /// a fragment function compiled under that field that reads a command's buffers, which finds
+     /// the command's fragment slot table at it.
+     MergedCommand,
++    /// Metal's `[[clip_distance]]` values on a device without `shaderClipDistance`, `count` of
++    /// them (1 to 4), as one `float` or `floatN` varying: the output of a vertex function that
++    /// writes clip distances there, and the smooth, perspective-correct, center-sampled input of
++    /// a fragment function compiled under `LoweringInputs::clip_distance_varying`, which demotes
++    /// to a helper (`OpDemoteToHelperInvocation`) at entry every invocation where any of them is
++    /// negative, before the body runs: no output, no memory write and no visibility count, as a
++    /// pixel the device clipped away would not have run. The distances are linear in clip space,
++    /// so their perspective-correct interpolation is the value the device's clipper would have
++    /// cut the primitive at; the test is at the pixel center (a multisampled pixel the plane
++    /// crosses keeps or drops all its samples), and the function runs for pixels Metal would
++    /// not rasterize.
++    ClipDistances { count: u32 },
+ }
+ 
+ impl IoRole {
+     /// Whether the role is a varying: a user varying, a raw index a vertex function writes for its
+-    /// fragment function, the primitive ID, or a merged draw's command. Link numbers these, and packs those a vertex
++    /// fragment function, the primitive ID, a merged draw's command, or the clip distances. Link numbers these, and packs those a vertex
+     /// function writes.
+     pub(crate) fn is_varying(&self) -> bool {
+         matches!(
+@@ -712,6 +735,7 @@ impl IoRole {
+                 | IoRole::RenderTargetArrayIndex
+                 | IoRole::PrimitiveId
+                 | IoRole::MergedCommand
++                | IoRole::ClipDistances { .. }
+         )
+     }
+ }
+diff --git a/crates/metal2vulkan/src/tests/engine_stage_io.rs b/crates/metal2vulkan/src/tests/engine_stage_io.rs
+index 020f619..b9a6642 100644
+--- a/crates/metal2vulkan/src/tests/engine_stage_io.rs
++++ b/crates/metal2vulkan/src/tests/engine_stage_io.rs
+@@ -255,7 +255,8 @@ fn locations_are_relocation_only() {
+ /// The refusals of the fixture's feature-dependent entries name the capability (the primitive id's
+ /// too), and the invariant position compiles with its `Invariant` decoration. The floor states
+ /// clip distances, sample-rate shading, dual-source blending and the vertex `Layer` output, so each
+-/// of those refusals is on `runtime-floor` without its feature (below the runtime's floor).
++/// of those refusals is on `runtime-floor` without its feature (below the runtime's floor); clip
++/// distances without theirs are a varying instead.
+ #[test]
+ fn feature_dependent_entries_name_their_capability() {
+     use crate::device::requirements::VkFeature as F;
+@@ -276,11 +277,25 @@ fn feature_dependent_entries_name_their_capability() {
+             other => panic!("{entry}: {other:?}"),
+         }
+     };
+-    needs(
+-        "stage_io_vertex_clip",
+-        Feature::ClipDistance,
+-        F::ShaderClipDistance,
+-    );
++    // Without `shaderClipDistance` the vertex function's clip distances are one smooth varying the
++    // pipeline's fragment function tests (`IoRole::ClipDistances`); the pipeline refuses only what
++    // that cannot express (`clip_distances_without_the_feature_are_a_varying_the_fragment_tests`).
++    let unclipped = profile_without(
++        "runtime-floor",
++        &[F::ShaderClipDistance],
++        DevicePolicy::RESIDENT_TABLES,
++    )
++    .expect("below the runtime's floor");
++    let clip = compile(&bc, "stage_io_vertex_clip", &unclipped).expect("the clip varying");
++    let io = &clip.interface.io;
++    assert!(!io
++        .builtins
++        .iter()
++        .any(|b| matches!(b, StageBuiltin::ClipDistance { .. })));
++    assert!(io
++        .outputs
++        .iter()
++        .any(|o| o.role == IoRole::ClipDistances { count: 2 }));
+     // A vertex `Layer` takes the output feature.
+     compile(&bc, "stage_io_vertex_layer", &floor).expect("the floor's Layer output");
+     needs(
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 92d15f7..f1e330e 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -2427,6 +2427,7 @@ field	metal2vulkan::pipeline::LoweringInputs.alpha_test	pub alpha_test: Option<c
+ field	metal2vulkan::pipeline::LoweringInputs.amplification_draws	pub amplification_draws: Option<AmplificationDraws>
+ field	metal2vulkan::pipeline::LoweringInputs.anisotropic_samplers	pub anisotropic_samplers: BTreeSet<SlotRef>
+ field	metal2vulkan::pipeline::LoweringInputs.call_threadgroups	pub call_threadgroups: bool
++field	metal2vulkan::pipeline::LoweringInputs.clip_distance_varying	pub clip_distance_varying: u32
+ field	metal2vulkan::pipeline::LoweringInputs.color_writes	pub color_writes: BTreeMap<u32, [Option<ChannelWrite>; 4]>
+ field	metal2vulkan::pipeline::LoweringInputs.cross_class	pub cross_class: BTreeMap<SlotRef, SampledType>
+ field	metal2vulkan::pipeline::LoweringInputs.cubic_samplers	pub cubic_samplers: BTreeMap<SlotRef, u32>
+@@ -6612,6 +6613,7 @@ method	metal2vulkan::pipeline::TileRenderPipelineDescriptor::new	pub fn new(tile
+ method	metal2vulkan::pipeline::TileRenderPipelineDescriptor::reflection	pub fn reflection(&self, budget: &crate::Budget) -> Result<RenderPipelineReflection, Error>
+ method	metal2vulkan::pipeline::TileRenderPipelineDescriptor::slot_writes	pub fn slot_writes(&self, budget: &crate::Budget) -> Result<SlotWrites, Error>
+ method	metal2vulkan::pipeline::VaryingKey::attribute	pub fn attribute(index: u32) -> VaryingKey
++method	metal2vulkan::pipeline::VaryingKey::clip_distances	pub fn clip_distances() -> VaryingKey
+ method	metal2vulkan::pipeline::VaryingKey::color	pub fn color(attachment: u32, index: u32) -> VaryingKey
+ method	metal2vulkan::pipeline::VaryingKey::merged_command	pub fn merged_command() -> VaryingKey
+ method	metal2vulkan::pipeline::VaryingKey::primitive_id	pub fn primitive_id() -> VaryingKey
+diff --git a/docs/REFUSALS.md b/docs/REFUSALS.md
+index d7ed8e7..a5906f5 100644
+--- a/docs/REFUSALS.md
++++ b/docs/REFUSALS.md
+@@ -113,7 +113,7 @@ Columns:
+ | `PrivatePrimitives` | One of Metal's private primitive types (a line loop, a triangle fan, quads, a quad strip) drawn in the pulled list form... | devices without buffer device addresses (`addressed_needs`); every device (not implemented) | `ours` | via a helper: 1: `crates/metal2vulkan/src/lower/stage_io/plan.rs (indices_feature)` | `rare`: a private primitive type drawn in the pulled list form (a vertex function that writes memory or the primitive_id varying, a vertex start past 2^31) on a device without device addresses |
+ | `VertexAmplification` | Vertex amplification | devices short of a Vulkan feature the site names; devices without VkFeature::Multiview; devices without VkFeature::MultiviewTessellationShader; every device (not implemented) | `ours` | 4: `crates/metal2vulkan/src/lower/stage_io/plan.rs (index_store)`, `crates/metal2vulkan/src/lower/tessellation/mod.rs (select_param)` (+2) | `rare`: vertex amplification |
+ | `LayeredRendering` | Layered rendering (`render_target_array_index`, `viewport_array_index`) | devices short of a Vulkan feature the site names; devices without VkFeature::ShaderOutputLayer; devices without VkFeature::ShaderOutputViewportIndex | `device` | 3: `crates/metal2vulkan/src/lower/mesh/mod.rs (target_index, 2 sites)`, `crates/metal2vulkan/src/lower/stage_io/plan.rs (index_store)` | `rare`: layered rendering on a device without its features |
+-| `ClipDistance` | Clip or cull distances | devices without VkFeature::ShaderClipDistance; devices without VkLimit::MaxClipDistances | `device` | 2: `crates/metal2vulkan/src/lower/mesh/mod.rs (select, 2 sites)` | `rare`: clip distances on a device without them |
++| `ClipDistance` | Clip or cull distances | devices without VkFeature::ShaderClipDistance; devices without VkFeature::ShaderDemoteToHelperInvocation; devices without VkLimit::MaxClipDistances | `device` | 5: `crates/metal2vulkan/src/lower/mesh/mod.rs (select, 2 sites)`, `crates/metal2vulkan/src/lower/stage_io/plan.rs (clip_distance_input)` (+2) | `rare`: clip distances on a device without them |
+ | `DualSourceBlending` | Dual-source blending | devices without VkFeature::DualSrcBlend; devices without VkLimit::MaxFragmentDualSrcAttachments | `device` | 3: `crates/metal2vulkan/src/metal/state.rs (blend_factor)`, `crates/metal2vulkan/src/pipeline/link/graphics.rs (check_outputs)` (+1) | `rare`: dual-source blending on a device without it |
+ | `Barycentrics` | Barycentric coordinates | devices without VkFeature::FragmentShaderBarycentric | `device` | 2: `crates/metal2vulkan/src/device/metal.rs (unsupported_features)`, `crates/metal2vulkan/src/lower/stage_io/plan.rs (param)` | `rare`: barycentric coordinates |
+ | `StencilExport` | Stencil export | devices without VkExtension::ExtShaderStencilExport | `device` | 1: `crates/metal2vulkan/src/lower/stage_io/plan.rs (entry)` | `rare`: stencil from the shader |
+@@ -436,7 +436,7 @@ Each refusal's sites, with the function that builds it.
+ - `feature::PrivatePrimitives`: `crates/metal2vulkan/src/lower/stage_io/plan.rs (indices_feature)`
+ - `feature::VertexAmplification`: `crates/metal2vulkan/src/lower/stage_io/plan.rs (index_store)`; `crates/metal2vulkan/src/lower/tessellation/mod.rs (select_param)`; `crates/metal2vulkan/src/pipeline/link/graphics.rs (vertex_amplification)`; `crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs (control_plan)`
+ - `feature::LayeredRendering`: `crates/metal2vulkan/src/lower/mesh/mod.rs (target_index, 2 sites)`; `crates/metal2vulkan/src/lower/stage_io/plan.rs (index_store)`
+-- `feature::ClipDistance`: `crates/metal2vulkan/src/lower/mesh/mod.rs (select, 2 sites)`
++- `feature::ClipDistance`: `crates/metal2vulkan/src/lower/mesh/mod.rs (select, 2 sites)`; `crates/metal2vulkan/src/lower/stage_io/plan.rs (clip_distance_input)`; `crates/metal2vulkan/src/pipeline/compile/api.rs (render_pipeline)`; `crates/metal2vulkan/src/pipeline/link/varyings.rs (check_clip_distances)`
+ - `feature::DualSourceBlending`: `crates/metal2vulkan/src/metal/state.rs (blend_factor)`; `crates/metal2vulkan/src/pipeline/link/graphics.rs (check_outputs)`; `crates/metal2vulkan/src/pipeline/rotated_blend.rs (rotated_blend)`
+ - `feature::Barycentrics`: `crates/metal2vulkan/src/device/metal.rs (unsupported_features)`; `crates/metal2vulkan/src/lower/stage_io/plan.rs (param)`
+ - `feature::StencilExport`: `crates/metal2vulkan/src/lower/stage_io/plan.rs (entry)`

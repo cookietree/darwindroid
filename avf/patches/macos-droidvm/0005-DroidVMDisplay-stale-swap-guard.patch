@@ -1,0 +1,90 @@
+DroidVMDisplay: notice (and optionally hide) a swap of a framebuffer nobody wrote since it was last on screen
+
+Dragging a window sometimes flashed back to a picture from a second or two before, then caught up
+(problem 2 of the window-drag notes). One way that happens: WindowServer swaps a framebuffer it did not composite into this
+time, so the screen shows whatever that surface held when it was last shown.
+
+Each framebuffer's IOSurface unlock seed is remembered when it goes on screen. A later swap of a surface other than the one shown,
+whose seed has not moved since, is such a frame. debug.droidvm_display_stale: bit 0 (default on) logs it ("DVT stale swap"),
+bit 1 keeps the picture on screen instead (no copy, fShown unchanged) and completes the swap. Off when the mirror (0004) or the
+GPU path is in use. With debug.droidvm_display_trace=1 the seed is traced ("DVT seed"); check that it moves on every normal swap
+before setting bit 1.
+
+Applied to the macOS-DroidVM tree by avf/k27/build.sh, after 0004.
+
+--- a/overlay/kext/DroidVMDisplay/DroidVMDisplay.cpp
++++ b/overlay/kext/DroidVMDisplay/DroidVMDisplay.cpp
+@@ -64,6 +64,16 @@
+     .oid_name = "droidvm_display_mirror", .oid_handler = sysctl_handle_int, .oid_fmt = "IU",
+     .oid_descr = "DroidVMDisplay: copy each frame into the next framebuffer", .oid_version = SYSCTL_OID_VERSION,
+ };
++// debug.droidvm_display_stale   bit 0: log a swap of a framebuffer whose IOSurface unlock seed has not moved since it was last
++//                                on screen (nobody locked it for writing: WindowServer swapped a frame it did not draw); bit 1: keep
++//                                the picture on screen for such a swap instead of copying the older one
++static unsigned gStale = 1;
++static struct sysctl_oid sysctl__debug_droidvm_display_stale = {
++    .oid_parent = &sysctl__debug_children, .oid_number = OID_AUTO,
++    .oid_kind = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2), .oid_arg1 = &gStale, .oid_arg2 = 0,
++    .oid_name = "droidvm_display_stale", .oid_handler = sysctl_handle_int, .oid_fmt = "IU",
++    .oid_descr = "DroidVMDisplay: log (1) or skip (2) swaps of framebuffers not written since shown", .oid_version = SYSCTL_OID_VERSION,
++};
+ static uint32_t traceID(const void *pointer) {return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(pointer) >> 4);}
+ 
+ // macOS 27's offsets. The addresses in these comments are those of the 26.5 collection where each was first found; k27/TODO.md
+@@ -376,6 +386,10 @@
+                                                     // takes milliseconds of the work loop)
+     IOSurface *fShown;
+     unsigned fRefreshLeft;
++    // Each framebuffer's unlock seed when it was last put on screen (pointers compared only, never followed).
++    struct { const IOSurface *surface; uint32_t seed; } fShownSeeds[4];
++    unsigned fShownSeedNext;
++    uint64_t fStaleSwaps;
+     unsigned fSwapInfoRead, fSwapInfoWrite;
+ };
+ 
+@@ -457,6 +471,7 @@
+     sysctl_register_oid(&sysctl__debug_droidvm_display_trace);
+     sysctl_register_oid(&sysctl__debug_droidvm_display_release);
+     sysctl_register_oid(&sysctl__debug_droidvm_display_mirror);
++    sysctl_register_oid(&sysctl__debug_droidvm_display_stale);
+     IOLog("DroidVMDisplay: started, display %ux%u at %u Hz\n", display_width(), display_height(), fRefreshHz);
+     return true;
+ }
+@@ -466,6 +481,7 @@
+     sysctl_unregister_oid(&sysctl__debug_droidvm_display_trace);
+     sysctl_unregister_oid(&sysctl__debug_droidvm_display_release);
+     sysctl_unregister_oid(&sysctl__debug_droidvm_display_mirror);
++    sysctl_unregister_oid(&sysctl__debug_droidvm_display_stale);
+     IOMobileFramebufferLegacy::stop(provider);
+     stopCopies();
+     releaseSurfaceMaps();
+@@ -902,6 +918,29 @@
+         }
+         if (!fGpu.ready())
+             waitForCopy();
++        // A framebuffer swapped again with the seed it had when it was last on screen holds that older frame.
++        uint32_t seed = ioSurfaceUnlockSeed(surface);
++        bool stale = false;
++        auto *seen = &fShownSeeds[fShownSeedNext % 4];
++        for (auto &entry : fShownSeeds)
++            if (entry.surface == surface)
++                seen = &entry;
++        if (seen->surface == surface && surface != fShown && seed == seen->seed && !fGpu.ready() && !gMirror) {
++            stale = true;
++            fStaleSwaps++;
++            if (gStale & 1)
++                IOLog("DVT stale swap %u s%08x seed %u (on screen s%08x), %llu so far%s\n", at<uint32_t>(swap, 980), traceID(surface), seed,
++                      traceID(fShown), fStaleSwaps, gStale & 2 ? ", kept the screen" : "");
++        }
++        if (seen->surface != surface)
++            fShownSeedNext++;
++        *seen = {surface, seed};
++        if (gTrace & 1)
++            IOLog("DVT seed s%08x %u\n", traceID(surface), seed);
++        if (stale && gStale & 2) {   // the picture on screen is newer: leave it and fShown, complete the swap
++            swap_complete_gated();
++            return;
++        }
+         IOSurface *mirror = nullptr;
+         if (!fGpu.ready() && gMirror) {
+             deferred = true;

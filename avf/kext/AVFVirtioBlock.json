@@ -1,0 +1,36 @@
+{
+  "name": "AVFVirtioBlock",
+  "bundle": "dev.darwindroid.driver.AVFVirtioBlock",
+  "version": "1.0.0",
+  "objects": "out/x12377/native-kexts/AVFVirtioBlock/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.iokit.IOStorageFamily": "1.0.0",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0"
+  },
+  "personalities": {
+    "AVFVirtioBlock": {
+      "CFBundleIdentifier": "dev.darwindroid.driver.AVFVirtioBlock",
+      "IOClass": "AVFVirtioBlock",
+      "IOProviderClass": "IOPlatformDevice",
+      "IONameMatch": "pci-host-cam-generic",
+      "IOProbeScore": 1000,
+      "IOMatchCategory": "AVFVirtioBlock"
+    }
+  },
+  "vtable": {
+    "class": "AVFVirtioBlock",
+    "base": "IOBlockStorageDevice",
+    "base_kext": "com.apple.iokit.IOStorageFamily",
+    "slots": 326,
+    "ignore_slots": [
+      16
+    ]
+  }
+}

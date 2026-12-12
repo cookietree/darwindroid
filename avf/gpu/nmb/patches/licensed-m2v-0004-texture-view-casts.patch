@@ -1,0 +1,248 @@
+SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+metal2vulkan runtime: build Metal's texture view casts between a 1D texture and a 1D array and between a 2D multisample
+texture and a 2D multisample array (applies to metal2vulkan 87a869f after AdrenoMetal bfb49d4's bridge/patches
+0001-0014 and 0096 and licensed-m2v-0001-0003). Texture::view built 1D to 1D, 2D to 2D or a 2D array, a 2D array, a cube
+or a cube array to any of those four, and 3D to 3D; any other change of type was Gap::TextureView { kind: TextureType }.
+On the Galaxy Tab S11 (gp40) Weather's VFX framework had one view refused that way (a view of texture 50 in format 115,
+RGBA16Float) about 30 ms before the app died; which cast it asked for is not known yet (the remote GPU app now logs the
+shapes of both textures). Apple's casts also take 1D to and from a 1D array and a 2D multisample texture to and from a 2D
+multisample array, and Vulkan views those images in place with no query: a 1D texture's and a 1D array's image are both
+VK_IMAGE_TYPE_1D, which a VK_IMAGE_VIEW_TYPE_1D view of one layer or a 1D_ARRAY view takes, and a multisample texture's
+and array's are VK_IMAGE_TYPE_2D of several samples, which a 2D view of one layer or a 2D_ARRAY view takes.
+- texture.rs: the four casts. A 1D or 2D multisample view takes one slice (Refusal::TextureViewSlices otherwise, as a 2D
+  view of several does). A 2D multisample view of one slice of a longer multisample array stays TextureViewKind::Slices,
+  as the array's own view of some of its slices already is.
+- error.rs: TextureViewKind::TextureType and Slices say what they now cover.
+- tests/view.rs: a device test of the casts (each view's type, width, sample count and array length, and a 1D view of a
+  1D array's slice read back through a blit) and of the two refusals.
+Checked with cargo check --tests and cargo clippy --lib --tests of the runtime under --cfg m2v_gpu on macOS, which build the
+new device test (clippy warns of nothing in the changed lines). The test itself needs a device at the runtime's floor, and
+this Mac's MoltenVK is below it (no nullDescriptor, no logicOp), so it has not run yet. Under --cfg m2v_gpu the runtime's
+test build already failed without this patch: tests/arrays.rs calls Arrays::new with three arguments where
+licensed-m2v-0002 made it four, and tests/memory.rs does not match MemoryClass::SharedCached of licensed-m2v-0003. Both
+were fixed in the scratch tree only to build the tests; this patch leaves them.
+
+diff --git a/crates/metal2vulkan-runtime/src/error.rs b/crates/metal2vulkan-runtime/src/error.rs
+index c5f23c8..d875de2 100644
+--- a/crates/metal2vulkan-runtime/src/error.rs
++++ b/crates/metal2vulkan-runtime/src/error.rs
+@@ -1958,7 +1958,9 @@ pub enum TextureViewKind {
+     /// texture in one format.
+     SurfacePixelFormat,
+     /// Another texture type than the casts built
+-    /// ([`Texture::new_texture_view`](crate::Texture::new_texture_view)).
++    /// ([`Texture::new_texture_view`](crate::Texture::new_texture_view)): Metal's own casts are
++    /// all built, so this is a type Metal's validation stops (a 3D view of a cube, a cube view of
++    /// a 2D texture).
+     TextureType,
+     /// A cube view of a 2D array whose image is not cube-compatible, one of Metal's casts: Vulkan
+     /// views an image as a cube only where the image was made cube-compatible, which a square 2D
+@@ -1966,7 +1968,8 @@ pub enum TextureViewKind {
+     /// its format and usage. A non-square array's image is not
+     /// (`VUID-VkImageCreateInfo-flags-08865`).
+     CubeOfArray,
+-    /// Some of the slices of a texture that is not a 1D or 2D array: a 2D multisample array's.
++    /// Some of the slices of a texture that is not a 1D or 2D array: a 2D multisample array's,
++    /// as a multisample array or as a 2D multisample texture of one of them.
+     Slices,
+     /// A view of a texture buffer: its texels are its buffer's bytes, read through a buffer view
+     /// that takes no other format, type or swizzle.
+diff --git a/crates/metal2vulkan-runtime/src/tests/view.rs b/crates/metal2vulkan-runtime/src/tests/view.rs
+index 46d2e13..598e870 100644
+--- a/crates/metal2vulkan-runtime/src/tests/view.rs
++++ b/crates/metal2vulkan-runtime/src/tests/view.rs
+@@ -9,7 +9,9 @@
+ //! its first. A view costs no
+ //! submission, no block and no copied byte. What Metal's validation stops is
+ //! `Refusal::TextureViewRange`, `Refusal::TextureViewSlices` or `Refusal::TextureViewFormat`, and
+-//! each kind of view the runtime does not build `Gap::TextureView` naming it. A view with a swizzle holds Metal's
++//! each kind of view the runtime does not build `Gap::TextureView` naming it. Metal's casts between
++//! a 1D texture and a 1D array, and between a 2D multisample texture and a multisample array, are
++//! made and report Metal's type, a 1D view of a 1D array's slice reading that slice's bytes. A view with a swizzle holds Metal's
+ //! combination of it over its parent's, in its descriptor and its resource ID's word, over a
+ //! texture of any usage. A view of another pixel format Metal views the texture as (its sRGB
+ //! sibling, or with `PixelFormatView` usage a same-size colour format) reads its parent's bytes,
+@@ -522,6 +524,134 @@ mod on_device {
+         });
+     }
+ 
++    /// Metal's casts between a 1D texture and a 1D array, and between a 2D multisample texture and
++    /// a 2D multisample array, which the runtime once left `TextureViewKind::TextureType`: a 1D
++    /// view of one slice of a 1D array reports Metal's type, width and array length, and a blit
++    /// copy out of it reads that slice's bytes; a 1D array view of a 1D texture reports an array
++    /// of one; a 1D view of two slices is `Refusal::TextureViewSlices`. Where the device renders 4
++    /// samples, a multisample array view of a multisample texture and a multisample view of a
++    /// multisample array of one slice report Metal's type, sample count and array length, and a
++    /// multisample view of one slice of a longer array is `TextureViewKind::Slices`, as the
++    /// array's own view of some of its slices is.
++    #[test]
++    fn every_device_views_1d_and_multisample_textures_as_metal_casts_them() {
++        each_device("texture_view_casts", |name, _, device| {
++            device
++                .grant_indices(IndexClass::Texture, 4096, 16)
++                .expect("a grant");
++            use TextureType::{Type1D, Type1DArray, Type2DMultisample, Type2DMultisampleArray};
++            let rgba = PixelFormat::RGBA8Unorm;
++            let line_bytes = |slice: u32| -> Vec<u8> {
++                (0..32).map(|i| (i * 17 + 3 + 41 * slice) as u8).collect()
++            };
++            let mut d = TextureDescriptor::new(Type1DArray, rgba, 8, 1);
++            d.array_length = 3;
++            d.usage = TextureUsage::SHADER_READ;
++            d.storage_mode = StorageMode::Shared;
++            let lines = device.new_texture(&d, Some(4096)).expect("a 1D array");
++            for slice in 0..3 {
++                let region = Region {
++                    origin: [0; 3],
++                    size: [8, 1, 1],
++                };
++                let bytes = line_bytes(slice);
++                (lines.replace_region(
++                    region,
++                    0,
++                    slice,
++                    crate::HostBytes::from(&bytes[..]),
++                    32,
++                    32,
++                ))
++                .expect("the bytes");
++            }
++            d.texture_type = Type1D;
++            d.array_length = 1;
++            let line = device.new_texture(&d, Some(4097)).expect("a 1D texture");
++            let block = (device.take_block(MemoryClass::Shared, 256)).expect("a Shared block");
++            let out = (device.new_buffer(block.id, 0, 256, Some(0))).expect("a buffer");
++            let queue = device.new_command_queue(1).expect("a queue");
++
++            let one = (lines.new_texture_view(rgba, Type1D, 0..1, 1..2, Some(4098)))
++                .unwrap_or_else(|error| panic!("{name}: a 1D view of a 1D array's slice: {error}"));
++            let got = one.descriptor();
++            assert_eq!(
++                (got.texture_type, got.width, got.array_length),
++                (Type1D, 8, 1),
++                "{name}: a 1D view of a 1D array's slice"
++            );
++            assert_eq!(
++                bytes(&queue, &one, &out, 4),
++                line_bytes(1),
++                "{name}: the 1D view's bytes"
++            );
++            let as_array = (line.new_texture_view(rgba, Type1DArray, 0..1, 0..1, Some(4099)))
++                .unwrap_or_else(|error| panic!("{name}: a 1D array view of a 1D texture: {error}"));
++            let got = as_array.descriptor();
++            assert_eq!(
++                (got.texture_type, got.width, got.array_length),
++                (Type1DArray, 8, 1),
++                "{name}: a 1D array view of a 1D texture"
++            );
++            assert!(
++                matches!(
++                    lines.new_texture_view(rgba, Type1D, 0..1, 0..2, Some(4100)),
++                    Err(Error::Refused(Refusal::TextureViewSlices { .. }))
++                ),
++                "{name}: a 1D view of two slices"
++            );
++
++            if device.supports_texture_sample_count(4) {
++                let mut d = TextureDescriptor::new(Type2DMultisample, rgba, 8, 8);
++                d.sample_count = 4;
++                d.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
++                d.storage_mode = StorageMode::Private;
++                let samples = device
++                    .new_texture(&d, Some(4101))
++                    .expect("a multisample texture");
++                d.texture_type = Type2DMultisampleArray;
++                let array_of_one =
++                    (device.new_texture(&d, Some(4102))).expect("a multisample array");
++                d.array_length = 2;
++                let array_of_two =
++                    (device.new_texture(&d, Some(4103))).expect("a multisample array");
++                for (case, parent, to, index) in [
++                    (
++                        "a multisample array view of a multisample texture",
++                        &samples,
++                        Type2DMultisampleArray,
++                        4104,
++                    ),
++                    (
++                        "a multisample view of a multisample array of one",
++                        &array_of_one,
++                        Type2DMultisample,
++                        4105,
++                    ),
++                ] {
++                    let made = (parent.new_texture_view(rgba, to, 0..1, 0..1, Some(index)))
++                        .unwrap_or_else(|error| panic!("{name}: {case}: {error}"));
++                    let got = made.descriptor();
++                    assert_eq!(
++                        (got.texture_type, got.sample_count, got.array_length),
++                        (to, 4, 1),
++                        "{name}: {case}"
++                    );
++                }
++                match array_of_two.new_texture_view(rgba, Type2DMultisample, 0..1, 1..2, Some(4106))
++                {
++                    Err(Error::Unsupported(Gap::TextureView {
++                        kind: TextureViewKind::Slices,
++                    })) => {}
++                    Err(error) => {
++                        panic!("{name}: a multisample view of one of two slices: {error}")
++                    }
++                    Ok(_) => panic!("{name}: a multisample view of one of two slices: made"),
++                }
++            }
++        });
++    }
++
+     /// A texture of Metal's unknown usage (0) takes every usage, `PixelFormatView`'s among them,
+     /// so Metal views it as any colour format of its texel's bytes: an `R8Unorm` and an `RG8Unorm`
+     /// texture of that usage, made with an index ([`Device::new_texture`]) and for views alone
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index cbcccf4..67d25be 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -4982,7 +4982,7 @@ impl Texture {
+             !flagged && !formats::views_without_usage(p.pixel_format, pixel_format);
+         let every_slice = slice_count == self::slices(p);
+         let fits = match texture_type {
+-            T::Type2D => slice_count == 1,
++            T::Type1D | T::Type2D | T::Type2DMultisample => slice_count == 1,
+             T::Cube => slice_count == 6,
+             T::CubeArray => slice_count.is_multiple_of(6),
+             _ => true,
+@@ -4993,12 +4993,16 @@ impl Texture {
+                 slice_count,
+             }));
+         }
+-        // Metal's casts (Apple's `makeTextureView(pixelFormat:textureType:levels:slices:)`): 1D to
+-        // 1D, 2D to 2D or a 2D array, a 2D array, a cube or a cube array to any of those four, and
+-        // 3D to 3D. Vulkan views a cube's or a cube array's image, which is cube-compatible, as a
+-        // 2D texture, a 2D array of its layers, a cube of six of them or a cube array of a multiple
+-        // of six (`imageCubeArray`, in the floor), and any image as a 2D array of one layer, with
+-        // no query, so each is one form on every device.
++        // Metal's casts (Apple's `makeTextureView(pixelFormat:textureType:levels:slices:)`): 1D or
++        // a 1D array to either, 2D to 2D or a 2D array, a 2D array, a cube or a cube array to any
++        // of those four, 3D to 3D, and a 2D multisample texture or array to either. Vulkan views a
++        // cube's or a cube array's image, which is cube-compatible, as a 2D texture, a 2D array of
++        // its layers, a cube of six of them or a cube array of a multiple of six
++        // (`imageCubeArray`, in the floor), any image as a 2D array of one layer, a 1D image (a 1D
++        // texture's or a 1D array's) as a 1D texture of one layer or a 1D array, and a 2D image of
++        // several samples as a 2D view of one layer or a 2D array view, with no query, so each is
++        // one form on every device. A multisample view of some of an array's slices stays
++        // `TextureViewKind::Slices`, as the array's own view of them does.
+         match (p.texture_type, texture_type) {
+             (from, to) if from == to => {
+                 let subrange = matches!(to, T::Type1DArray | T::Type2DArray | T::CubeArray);
+@@ -5007,6 +5011,12 @@ impl Texture {
+                 }
+             }
+             (T::Type2D, T::Type2DArray) | (T::Type2DArray, T::Type2D) => {}
++            (T::Type1D, T::Type1DArray) | (T::Type1DArray, T::Type1D) => {}
++            (T::Type2DMultisample, T::Type2DMultisampleArray) => {}
++            (T::Type2DMultisampleArray, T::Type2DMultisample) if every_slice => {}
++            (T::Type2DMultisampleArray, T::Type2DMultisample) => {
++                return gap(TextureViewKind::Slices)
++            }
+             (T::Cube | T::CubeArray, T::Type2D | T::Type2DArray | T::Cube | T::CubeArray) => {}
+             (T::Type2DArray, T::Cube | T::CubeArray) if inner.imaged().cube => {}
+             (T::Type2DArray, T::Cube | T::CubeArray) => return gap(TextureViewKind::CubeOfArray),

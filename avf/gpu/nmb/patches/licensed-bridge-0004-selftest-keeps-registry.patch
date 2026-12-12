@@ -1,0 +1,31 @@
+SPDX-License-Identifier: MIT
+Bridge selftest: keep the device's registry alive (applies to AdrenoMetal bfb49d4 after bridge/patches 0001-0014, 0096 and
+licensed-bridge-0001-0003). nmb_selftest opened the device with `Ok((device, _registry)) => device`, which drops the registry at
+the end of the match arm. The registry is the device's consumer allocation context: Registry::for_device finds it through a weak
+reference keyed by the VkDevice, so every pipeline, buffer and resource-ID lookup after it failed with "device has no consumer
+allocation context" (first seen on the Tab S11 at stage 0x6503, compute). Nothing about Android or Mali: the same selftest fails
+anywhere. nmb_device_open was never affected, since NmbDevice keeps the registry next to the device. The selftest now keeps the
+opened tuple, which drops the device first, as NmbDevice does.
+
+diff --git a/bridge/NativeMetalBridge.rs b/bridge/NativeMetalBridge.rs
+index 27dd7a8..4cc9764 100644
+--- a/bridge/NativeMetalBridge.rs
++++ b/bridge/NativeMetalBridge.rs
+@@ -451,10 +451,15 @@ fn quartzcore(run: &mut Run, device: &Device, bytes: &[u8]) -> Result<(), String
+ 
+ fn selftest(run: &mut Run, loader: &CStr, cache: &CStr, qc: &[u8]) -> u32 {
+     run.step(0x6501);
+-    let device = match open(loader, cache) {
+-        Ok((device, _registry)) => device,
++    // The registry is the device's consumer allocation context: pipelines, buffers and resource IDs find it through a weak reference
++    // (Registry::for_device), so it has to live as long as the device, as in nmb_device_open. A `_registry` binding in the match arm
++    // dropped it at once and every pipeline then failed with "device has no consumer allocation context". The tuple drops the device
++    // first, as NmbDevice does.
++    let opened = match open(loader, cache) {
++        Ok(opened) => opened,
+         Err(why) => return run.fail(0x6501, why),
+     };
++    let device = &opened.0;
+     run.step(0x6502);
+     let library = match crate::library::Library::from_air(FIXTURE_AIR) {
+         Ok(library) => library,

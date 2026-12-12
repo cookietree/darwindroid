@@ -1,0 +1,55 @@
+k27: keep the network file system clients (NFS, SMB, WebDAV), moving their code out of the kernel's way
+
+mount_nfs could not mount the tablet's folder (avf/docs/reports/tablet-files.md): "Loading com.apple.filesystems.nfs status =
+0xdc008001". On Apple silicon the file system kexts exist only inside the boot kernel collection (nfs.kext and smbfs.kext on
+the System volume are codeless bundles), and kc-build keeps only the kexts of configs/kc-keep.txt. Keeping nfs as it
+is would not do either: the k27 kernel's __TEXT_EXEC (k27/segaddrs.sh) starts 0x8630 bytes before nfs's code ends, and
+com.apple.kext.triggers, which nfs, smbfs and autofs link against, lies wholly inside it (as tmpfs does, k27/TODO.md).
+
+configs/kc-keep.txt gains com.apple.filesystems.nfs, .smbfs and .webdav (with their libraries com.apple.kext.triggers and
+com.apple.kec.Compression). k27/kc-build27.py first runs k27/kc-move-text.py (from avf/k27, which avf/k27/build.sh installs): it
+moves the __TEXT_EXEC of every kept kext the kernel overlaps to free space below the kernel's, fixes what refers to that code
+(PC-relative instructions that leave it, chained pointers into it, the kexts' load commands, symbols and function starts), writes
+the result to OUTPUT's directory as kc27-moved.bin, and kc-build builds from that. It stops the build when a kext cannot be moved.
+
+nfs starts at boot (its IOResources personality matches IOBSD); smbfs and webdav load when mount_smbfs or mount_webdav asks.
+k27/kc27-layout.py, which is not part of the build, does not know about the move and reports these kexts as conflicts.
+
+Applied to the macOS-DroidVM tree by avf/k27/build.sh.
+
+--- a/configs/kc-keep.txt
++++ b/configs/kc-keep.txt
+@@ -16,3 +16,6 @@ com.apple.driver.AppleMultitouchDriver
+ com.apple.iokit.IOBluetoothFamily
+ com.apple.driver.AppleVPCredentialManager
+ com.apple.driver.driverkit.serial
++com.apple.filesystems.nfs
++com.apple.filesystems.smbfs
++com.apple.filesystems.webdav
+--- a/k27/kc-build27.py
++++ b/k27/kc-build27.py
+@@ -6,6 +6,7 @@ The top-level segment starts come from k27/segaddrs.json (k27/kc27-layout.py, th
+ import importlib.util
+ import json
+ import os
++import subprocess
+ import sys
+ from pathlib import Path
+ 
+@@ -42,6 +43,16 @@ def recording_link(*args, **kwargs):
+ 
+ 
+ module.kc_native.link = recording_link
++# avf: a kept kext whose code the kernel's __TEXT_EXEC covers (configs/kc-keep.txt's network file system clients nfs, smbfs and webdav,
++# and com.apple.kext.triggers, which they link against) would be overwritten by it. k27/kc-move-text.py (avf/k27, installed by
++# avf/k27/build.sh) moves such code below the kernel's first, into a copy of the collection next to OUTPUT, and kc-build reads that.
++mover = HERE / 'kc-move-text.py'
++if not mover.exists():
++    raise SystemExit(f'{mover} is missing (avf/k27/build.sh installs it)')
++moved = Path(sys.argv[3]).with_name('kc27-moved.bin')
++if subprocess.run([sys.executable, str(mover), sys.argv[1], sys.argv[2], str(moved), *sys.argv[4:]]).returncode:
++    raise SystemExit('Error: kc-move-text.py failed (its reason is above): no kernel collection built')
++sys.argv[1] = str(moved)
+ module.main()
+ output = Path([a for a in sys.argv[1:] if not a.startswith('-')][2])
+ output.with_suffix('.natives.json').write_text(json.dumps(natives))

@@ -1,0 +1,78 @@
+# REUSE.toml (REUSE spec 3.2): licences of the files that cannot carry a comment header, or whose header would be noise
+# (JSON, patches, logs, Markdown). Sources that can carry a comment have an SPDX header (avf/tools/release/add-spdx-headers.py).
+# The licence texts are in LICENSES/. Check with `reuse lint`.
+version = 1
+
+# Our own documentation, configuration and repository files.
+[[annotations]]
+path = [
+  ".gitignore",
+  "REUSE.toml",
+  "THIRD_PARTY_NOTICES.md",
+  "README.md",
+  "avf/README.md",
+  "avf/app/README.md",
+  "avf/docs/**",
+  "avf/vm/*.json",
+  "avf/kext/*.json",
+  "avf/disk/*.json",
+  "avf/gpu/nmb/*.Cargo.lock",
+  "avf/gpu/remote/metal/apps.txt",
+  "avf/gpu/remote/shaders/*.ll",
+  "avf/camera/guest/*.entitlements",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 DarwinDroid contributors"
+SPDX-License-Identifier = "BSD-2-Clause-Patent"
+
+# Derived from macOS-DroidVM configs/product-k27.json (no upstream licence; configuration data: boot arguments, kext lists).
+[[annotations]]
+path = "avf/k27/product-avf.json"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 DarwinDroid contributors"
+SPDX-License-Identifier = "BSD-2-Clause-Patent"
+
+# XNU patches. APSL-2.0 section 2.2(c) requires published modifications of XNU to be released under the APSL; 0001 comes from
+# Droid-VM/UniXNU-droidvm (ipados27/patches/xnu-12377/droidvm-serial-uarts.patch).
+[[annotations]]
+path = "avf/patches/xnu-12377/*.patch"
+precedence = "override"
+SPDX-FileCopyrightText = ["Apple Inc.", "2026 UniXNU contributors", "2026 DarwinDroid contributors"]
+SPDX-License-Identifier = "APSL-2.0"
+
+# Patches to macOS-DroidVM: DroidVMDisplay.cpp carries SPDX-License-Identifier: BSD-2-Clause-Patent. 0006 also changes
+# configs/kc-keep.txt and k27/kc-build27.py, which carry no licence upstream; the patch holds our changes and their diff context.
+[[annotations]]
+path = "avf/patches/macos-droidvm/*.patch"
+precedence = "override"
+SPDX-FileCopyrightText = ["2026 macOS-DroidVM contributors", "2026 DarwinDroid contributors"]
+SPDX-License-Identifier = "BSD-2-Clause-Patent"
+
+# Patches to edk2 (ArmPkg) and Droid-VM/edk2-gunyah (GunyahPkg); both trees are BSD-2-Clause-Patent.
+[[annotations]]
+path = "avf/firmware/patches/**"
+precedence = "override"
+SPDX-FileCopyrightText = ["2019 TianoCore and contributors", "2026 DarwinDroid contributors"]
+SPDX-License-Identifier = "BSD-2-Clause-Patent"
+
+# Patches to UniXNU/AdrenoMetal's bridge bfb49d4 (MIT, "NativeMetal contributors").
+[[annotations]]
+path = "avf/gpu/nmb/patches/licensed-bridge-*.patch"
+precedence = "override"
+SPDX-FileCopyrightText = ["2026 NativeMetal contributors", "2026 DarwinDroid contributors"]
+SPDX-License-Identifier = "MIT"
+
+# Patches to the UniXNU/metal2vulkan fork 87a869f of steelbrain/metal2vulkan; offered under metal2vulkan's own dual licence so they
+# can go upstream.
+[[annotations]]
+path = "avf/gpu/nmb/patches/licensed-m2v-*.patch"
+precedence = "override"
+SPDX-FileCopyrightText = ["metal2vulkan contributors", "2026 DarwinDroid contributors"]
+SPDX-License-Identifier = "GPL-2.0-or-later OR LGPL-3.0-or-later"
+
+# Demo recordings made on the test tablet. They show this project's app and macOS's user interface (Apple's) as it ran in it.
+[[annotations]]
+path = "media/**"
+precedence = "override"
+SPDX-FileCopyrightText = "2026 DarwinDroid contributors"
+SPDX-License-Identifier = "LicenseRef-DarwinDroid-Recording"

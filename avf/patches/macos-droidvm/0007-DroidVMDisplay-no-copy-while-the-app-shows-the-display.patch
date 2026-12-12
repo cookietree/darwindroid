@@ -1,0 +1,167 @@
+DroidVMDisplay: no copy into the boot framebuffer while the app shows the display (the lease)
+
+With WindowServer on the tablet's GPU (WS2) the app shows WindowServer's framebuffers on its own overlay, and the swapped IOSurface's
+pages in the guest hold no picture ('CA Framebuffer' write-backs are 0). DroidVMDisplay still copied each swapped framebuffer on the
+CPU into the boot framebuffer under the overlay (5.4 ms each, 4.4 ms of it reading the IOSurface; gp50) and made each swap wait for
+the copy of the one before (program_hardware_gated: waitForCopy, as fGpu is virtio-gpu, which AVF never has).
+
+A lease, as AVFDisplayLink's (debug.avf_display_lease): debug.droidvm_display_lease, milliseconds (at most 10000; anybody may write
+it, WindowServer runs as _windowserver; reading gives what is left, 0 ends it). AVFRemoteMetal in WindowServer renews it every second
+for 3 s while the app shows the display (avf/docs/reports/gpu-app-renderer.md, task 16). While it runs a swap is neither copied nor
+made to wait for a copy: it completes at once, and the surface follows as the one on screen. When it runs out (WindowServer gone, or
+composing with AVFSoftMetal again) the VBL tick copies the surface on screen once, and every swap is copied as before.
+
+Also patch 0005's stale-swap log: WindowServer on the GPU path never moves a framebuffer's unlock seed (seed 0), so every WS2 swap
+was "DVT stale swap" (about 11 lines a second). A swap with seed 0, or in the lease, is not taken as stale.
+
+New lines in the kernel log: "the app shows the display (debug.droidvm_display_lease): swaps complete without a copy", "the lease
+ran out after N swaps not copied: copying again", and in the 10 s report "N swaps so far in the lease, not copied".
+
+Applied to the macOS-DroidVM tree by avf/k27/build.sh, after 0006.
+
+diff --git a/overlay/kext/DroidVMDisplay/DroidVMDisplay.cpp b/overlay/kext/DroidVMDisplay/DroidVMDisplay.cpp
+index aed1fd6..8c95ff3 100644
+--- a/overlay/kext/DroidVMDisplay/DroidVMDisplay.cpp
++++ b/overlay/kext/DroidVMDisplay/DroidVMDisplay.cpp
+@@ -74,6 +74,44 @@ static struct sysctl_oid sysctl__debug_droidvm_display_stale = {
+     .oid_name = "droidvm_display_stale", .oid_handler = sysctl_handle_int, .oid_fmt = "IU",
+     .oid_descr = "DroidVMDisplay: log (1) or skip (2) swaps of framebuffers not written since shown", .oid_version = SYSCTL_OID_VERSION,
+ };
++// debug.droidvm_display_lease   milliseconds (at most 10000) during which the app shows the display itself (WindowServer on the
++//                                tablet's GPU, WS2): AVFRemoteMetal in WindowServer renews it every second, as AVFDisplayLink's
++//                                debug.avf_display_lease. While it runs a swap is not copied into the boot framebuffer (the app's
++//                                overlay covers it, and on WS2 the swapped IOSurface's pages hold no picture: the app has it) and does
++//                                not wait for the copy of the one before; it completes at once. When it runs out the surface on screen
++//                                is copied once and swaps are copied as before. Reading gives the milliseconds left; 0 ends it.
++static uint64_t gLeaseUntil = 0;   // mach_absolute_time() until which the lease runs, 0 none
++static constexpr int kLeaseMostMs = 10000;
++static int leaseLeftMs()
++{
++    const uint64_t until = __atomic_load_n(&gLeaseUntil, __ATOMIC_RELAXED), now = mach_absolute_time();
++    uint64_t left = 0;
++    if (until > now)
++        absolutetime_to_nanoseconds(until - now, &left);
++    return static_cast<int>(left / 1000000);
++}
++static bool leaseRuns() {return mach_absolute_time() < __atomic_load_n(&gLeaseUntil, __ATOMIC_RELAXED);}
++static int leaseHandler(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
++{
++    int value = leaseLeftMs();
++    int error = sysctl_handle_int(oid, &value, 0, request);
++    if (error || !request->newptr)
++        return error;
++    if (value < 0)
++        value = 0;
++    if (value > kLeaseMostMs)
++        value = kLeaseMostMs;
++    uint64_t interval = 0;
++    nanoseconds_to_absolutetime(static_cast<uint64_t>(value) * 1000000, &interval);
++    __atomic_store_n(&gLeaseUntil, value ? mach_absolute_time() + interval : 0, __ATOMIC_RELAXED);
++    return 0;
++}
++static struct sysctl_oid sysctl__debug_droidvm_display_lease = {   // anybody may write it: WindowServer runs as _windowserver
++    .oid_parent = &sysctl__debug_children, .oid_number = OID_AUTO,
++    .oid_kind = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2), .oid_arg1 = nullptr,
++    .oid_arg2 = 0, .oid_name = "droidvm_display_lease", .oid_handler = leaseHandler, .oid_fmt = "I",
++    .oid_descr = "DroidVMDisplay: milliseconds of swaps not copied (the app shows the display itself)", .oid_version = SYSCTL_OID_VERSION,
++};
+ static uint32_t traceID(const void *pointer) {return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(pointer) >> 4);}
+ 
+ // macOS 27's offsets. The addresses in these comments are those of the 26.5 collection where each was first found; k27/TODO.md
+@@ -390,6 +428,9 @@ private:
+     struct { const IOSurface *surface; uint32_t seed; } fShownSeeds[4];
+     unsigned fShownSeedNext;
+     uint64_t fStaleSwaps;
++    // The lease (debug.droidvm_display_lease): whether the last swap came in one, and the swaps completed without a copy
++    bool fLeased;
++    uint64_t fLeaseSwaps;
+     unsigned fSwapInfoRead, fSwapInfoWrite;
+ };
+ 
+@@ -472,6 +513,7 @@ bool DroidVMDisplay::start(IOService *provider)
+     sysctl_register_oid(&sysctl__debug_droidvm_display_release);
+     sysctl_register_oid(&sysctl__debug_droidvm_display_mirror);
+     sysctl_register_oid(&sysctl__debug_droidvm_display_stale);
++    sysctl_register_oid(&sysctl__debug_droidvm_display_lease);
+     IOLog("DroidVMDisplay: started, display %ux%u at %u Hz\n", display_width(), display_height(), fRefreshHz);
+     return true;
+ }
+@@ -482,6 +524,7 @@ void DroidVMDisplay::stop(IOService *provider)
+     sysctl_unregister_oid(&sysctl__debug_droidvm_display_release);
+     sysctl_unregister_oid(&sysctl__debug_droidvm_display_mirror);
+     sysctl_unregister_oid(&sysctl__debug_droidvm_display_stale);
++    sysctl_unregister_oid(&sysctl__debug_droidvm_display_lease);
+     IOMobileFramebufferLegacy::stop(provider);
+     stopCopies();
+     releaseSurfaceMaps();
+@@ -603,6 +646,12 @@ IOReturn DroidVMDisplay::swap_begin_gated()
+             fDropped++;
+         }
+     }
++    if (fLeased && !leaseRuns()) {   // the lease ran out (WindowServer gone, or back on AVFSoftMetal): the screen is copied again
++        fLeased = false;
++        IOLog("DroidVMDisplay: the lease ran out after %llu swaps not copied: copying again\n", fLeaseSwaps);
++        if (fShown && !fGpu.ready())
++            requestCopy(fShown, true);
++    }
+     if (fFrames == frames && fShown && fRefreshLeft && fGpu.ready()) {   // a CPU-composited surface is whole when swapped (fCopyAsked)
+         unsigned elapsed = kRefreshTicks - --fRefreshLeft;
+         if (!(elapsed & (elapsed - 1)) || !fRefreshLeft)
+@@ -624,6 +673,9 @@ IOReturn DroidVMDisplay::swap_begin_gated()
+               fCopyMaxNs / 1000, fWaitReleased);
+         if (fCopiesSkipped)
+             IOLog("DroidVMDisplay: %llu copies skipped for newer ones\n", fCopiesSkipped);
++        if (fLeaseSwaps)
++            IOLog("DroidVMDisplay: %llu swaps so far in the lease, not copied (the app shows the display)%s\n", fLeaseSwaps,
++                  fLeased ? "" : "; the lease has run out");
+         if (fCopyWaits)
+             IOLog("DroidVMDisplay: %llu swaps waited for the copy of the previous surface, mean %llu us\n", fCopyWaits,
+                   fCopyWaitNs / fCopyWaits / 1000);
+@@ -916,16 +968,24 @@ void DroidVMDisplay::program_hardware_gated()
+             if (gap > fFrameGapMaxNs)
+                 fFrameGapMaxNs = gap;
+         }
+-        if (!fGpu.ready())
++        // The lease (0007): the app shows the display, nobody sees the boot framebuffer: no copy, no wait for the one before.
++        const bool leased = !fGpu.ready() && leaseRuns();
++        if (leased != fLeased) {
++            fLeased = leased;
++            if (leased)
++                IOLog("DroidVMDisplay: the app shows the display (debug.droidvm_display_lease): swaps complete without a copy\n");
++        }
++        if (!fGpu.ready() && !leased)
+             waitForCopy();
+-        // A framebuffer swapped again with the seed it had when it was last on screen holds that older frame.
++        // A framebuffer swapped again with the seed it had when it was last on screen holds that older frame. Not for seed 0 (the
++        // GPU path never moves it: WindowServer on the tablet's GPU writes no page of it) nor in a lease (no copy to hold back).
+         uint32_t seed = ioSurfaceUnlockSeed(surface);
+         bool stale = false;
+         auto *seen = &fShownSeeds[fShownSeedNext % 4];
+         for (auto &entry : fShownSeeds)
+             if (entry.surface == surface)
+                 seen = &entry;
+-        if (seen->surface == surface && surface != fShown && seed == seen->seed && !fGpu.ready() && !gMirror) {
++        if (seen->surface == surface && surface != fShown && seed == seen->seed && seed && !leased && !fGpu.ready() && !gMirror) {
+             stale = true;
+             fStaleSwaps++;
+             if (gStale & 1)
+@@ -941,6 +1001,19 @@ void DroidVMDisplay::program_hardware_gated()
+             swap_complete_gated();
+             return;
+         }
++        if (leased) {   // complete it now; fShown follows, for the copy when the lease runs out
++            fLeaseSwaps++;
++            if (gTrace & 1)
++                IOLog("DVT swap %u layers %#x s%08x in the lease, not copied\n", at<uint32_t>(swap, 980), layers, traceID(surface));
++            if (surface != fShown) {
++                reinterpret_cast<OSObject *>(surface)->retain();
++                if (fShown)
++                    reinterpret_cast<OSObject *>(fShown)->release();
++                fShown = surface;
++            }
++            swap_complete_gated();
++            return;
++        }
+         IOSurface *mirror = nullptr;
+         if (!fGpu.ready() && gMirror) {
+             deferred = true;

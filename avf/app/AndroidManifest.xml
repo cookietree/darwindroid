@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-FileCopyrightText: 2026 DarwinDroid contributors -->
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.darwindroid.app"
+    android:versionCode="1"
+    android:versionName="0.1">
+
+    <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="35" />
+
+    <!-- Both are "development" permissions on the tablet: grant them with adb shell pm grant (avf/app/README.md). -->
+    <uses-permission android:name="android.permission.MANAGE_VIRTUAL_MACHINE" />
+    <uses-permission android:name="android.permission.USE_CUSTOM_VIRTUAL_MACHINE" />
+    <!-- VmService: keeps the process (and crosvm, which runs as the app's uid) out of the cached-app freezer while a VM runs. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- VmService: once RECORD_AUDIO is granted, also a microphone service, so that the microphone records with the screen off. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <!-- VmService: a partial wake lock, without which Android suspends the SoC (and with it the VM) between wakeups once the screen is off. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- NetBridge: the guest's connections leave as this app's sockets; the default network's changes go to the guest. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- GuestAudio: the tablet's microphone as the Mac's "Tablet Microphone", open only while a Mac app records; asked at run time. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- GuestCamera: the tablet's camera as the Mac's "Tablet Camera", open only while a Mac app streams; asked at run time. VmService
+         takes the camera type once it is granted, so that the camera stays open while the app is not on the screen. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+    <!-- TabletFiles: the tablet's storage as the Mac's /Volumes/Tablet. "All files access", which the user turns on in Settings
+         (the bar's Files button opens the page); without it the guest's mounts are refused. -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+
+    <!-- TabletFiles.share: whether Quick Share takes the guest's files (package visibility), before the share sheet. -->
+    <queries>
+        <package android:name="com.samsung.android.app.sharelive" />
+    </queries>
+
+    <!-- allowBackup off: files/systems (OsLibrary) holds the user's macOS disks, which must not leave the tablet in a backup. -->
+    <application
+        android:label="DarwinDroid"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
+        android:allowBackup="false"
+        android:debuggable="true"
+        android:extractNativeLibs="false">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:screenOrientation="sensorLandscape"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
+            android:windowSoftInputMode="adjustNothing|stateAlwaysHidden"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <!-- The OS library's list and import (avf/docs/bring-your-own-macos.md); MainActivity and the settings open it. -->
+        <activity
+            android:name=".OsLibraryActivity"
+            android:exported="false"
+            android:screenOrientation="sensorLandscape"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density" />
+        <!-- The settings (system, CPU cores, memory): no launcher entry of their own (the app has one icon). They open from the
+             bar's Settings button, the app icon's long-press shortcut (MainActivity.publishShortcuts) and VmService's notification.
+             A task of their own, so that they open beside a running macOS (whose screen has no bar) without touching its task:
+             a launcher shortcut clears the task it starts in. Exported without an intent filter, for adb am start (avf/app/README.md). -->
+        <activity
+            android:name=".SettingsActivity"
+            android:label="Settings"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:taskAffinity="dev.darwindroid.app.settings"
+            android:screenOrientation="sensorLandscape"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density" />
+        <service
+            android:name=".VmService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse|microphone|camera">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Runs a virtual machine that must keep running while the screen is off" />
+        </service>
+        <!-- TabletFiles.share: read-only URIs of the shared files for Quick Share and the share sheet (per-URI grants only). -->
+        <provider
+            android:name=".ShareProvider"
+            android:authorities="dev.darwindroid.app.files"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+        <!-- ClipboardBridge: the picture the guest copied, as the URI on Android's clipboard (read grants to the app that pastes). -->
+        <provider
+            android:name=".ClipboardProvider"
+            android:authorities="dev.darwindroid.app.clip"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+    </application>
+</manifest>

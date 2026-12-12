@@ -1,0 +1,81 @@
+PrePi: touch all guest RAM once before any secondary vCPU runs (GenieZone SMP)
+
+MediaTek GenieZone maps a VM's RAM into stage 2 on the guest's first touch. With
+several vCPUs faulting in fresh RAM at once (an SMP macOS guest's first 15-30 s:
+APFS mount, launchd, the dyld shared cache), one vCPU's run returns
+GZVM_EXIT_INTERNAL_ERROR, the next returns an unknown exit reason, and crosvm
+aborts. A single vCPU never hit it. Reading and writing back one word per page
+from the boot vCPU makes all of RAM resident before the kernel starts the others.
+The firmware volume is mapped read-only here, so its pages are only read.
+
+diff --git a/GunyahPkg/PrePi/PrePi.c b/GunyahPkg/PrePi/PrePi.c
+index 56f994a..b387b42 100755
+--- a/GunyahPkg/PrePi/PrePi.c
++++ b/GunyahPkg/PrePi/PrePi.c
+@@ -22,6 +22,57 @@
+ 
+ #include "PrePi.h"
+ 
++/**
++  Touch every page of the guest RAM once, from this boot vCPU, before any other vCPU runs.
++
++  MediaTek GenieZone maps a VM's RAM into stage 2 as the guest first touches it. With several vCPUs faulting in fresh RAM at
++  the same time (an SMP guest's first seconds of heavy disk and memory use), a vCPU's run comes back as GZVM_EXIT_INTERNAL_ERROR
++  and crosvm aborts ("unknown gzvm exit reason"); one vCPU never hit it. Reading and writing back one word a page makes all of RAM
++  resident here, while only this vCPU exists, so the guest's later accesses take no stage-2 faults.
++**/
++STATIC
++VOID
++PrefaultSystemMemory (
++  VOID
++  )
++{
++  UINT64            Base;
++  UINT64            Size;
++  UINT64            Offset;
++  UINT64            FvStart;
++  UINT64            FvEnd;
++  UINT64            Start;
++  UINT64            Nanoseconds;
++  volatile UINT64   *Word;
++  CHAR8             Buffer[100];
++  UINTN             CharCount;
++
++  Base    = PcdGet64 (PcdSystemMemoryBase);
++  Size    = PcdGet64 (PcdSystemMemorySize);
++  FvStart = PcdGet64 (PcdFvBaseAddress);
++  FvEnd   = FvStart + FixedPcdGet32 (PcdFvSize);
++  Start   = GetPerformanceCounter ();
++  for (Offset = 0; Offset < Size; Offset += EFI_PAGE_SIZE) {
++    Word = (volatile UINT64 *)(UINTN)(Base + Offset);
++    if ((Base + Offset >= FvStart) && (Base + Offset < FvEnd)) {
++      (VOID)*Word;                // this firmware's own volume, mapped read-only
++    } else {
++      *Word = *Word;
++    }
++  }
++
++  Nanoseconds = GetTimeInNanoSecond (GetPerformanceCounter () - Start);
++  CharCount   = AsciiSPrint (
++                  Buffer,
++                  sizeof (Buffer),
++                  "AVF: prefaulted RAM 0x%lx+0x%lx in %Lu ms\n\r",
++                  Base,
++                  Size,
++                  Nanoseconds / 1000000
++                  );
++  SerialPortWrite ((UINT8 *)Buffer, CharCount);
++}
++
+ VOID
+ PrePiMain (
+   IN  UINTN   UefiMemoryBase,
+@@ -74,6 +125,8 @@ PrePiMain (
+                 );
+   SerialPortWrite ((UINT8 *)Buffer, CharCount);
+ 
++  PrefaultSystemMemory ();
++
+   // Create the Stacks HOB (reserve the memory for all stacks)
+   StacksSize = PcdGet32 (PcdCPUCorePrimaryStackSize);
+   BuildStackHob (StacksBase, StacksSize);

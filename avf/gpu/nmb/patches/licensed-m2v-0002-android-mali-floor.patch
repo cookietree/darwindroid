@@ -1,0 +1,335 @@
+SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+metal2vulkan runtime: let an Android GPU without seven of the floor's features, VK_EXT_robustness2 and Shared storage's
+cached-and-coherent memory open the device (applies to metal2vulkan 87a869f after AdrenoMetal bfb49d4's bridge/patches
+0001-0014 and 0096 and licensed-m2v-0001). The fork's floor was written for desktop drivers and Turnip; Mali-G925 (Galaxy Tab
+S11, Vulkan 1.3.278) failed it at nmb_device_open with BelowFloor: VK_EXT_robustness2 (nullDescriptor, robustImageAccess2),
+bresenhamLines, shaderClipDistance, shaderTessellationAndGeometryPointSize, multiViewport, vertexPipelineStoresAndAtomics, and
+a memory type with HOST_VISIBLE | HOST_COHERENT | HOST_CACHED (its host memory is coherent or cached, never both). Every
+limit, queue and other feature passes. On target_os = "android" only:
+- floor.rs: those features are enabled where the device reports them and left off otherwise (RELAXED_FEATURES), and
+  VK_EXT_robustness2 is enabled where listed (relaxed_extension). The translator already has a form for each: without
+  robustImageAccess2 it checks image reads in the shader (memory::contain::device_reads_texels); it refuses by name a
+  function that writes clip distances, stores from a vertex function or writes a viewport index; tessellation point sizes
+  fall to 1. Shared storage takes HOST_VISIBLE | HOST_COHERENT where no type has all three flags (SHARED_FALLBACK): still
+  coherent, as Metal's Shared storage is, read uncached by the host.
+- device.rs: robustness2's feature structure is chained only with its extension. Core::bresenham says whether lines take
+  VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT; render.rs chains that state only then (else lines draw by the device's rule).
+- arrays.rs: without nullDescriptor no null image or buffer view is written. Set 1's texture and texel arrays are not
+  filled at creation (only the sampler arrays are), and a released or displaced element keeps its last descriptor. Every
+  binding is partially bound, so an element no draw reads needs no valid descriptor; a program that reads a nil or stale
+  texture index gets undefined results instead of zeros (the Metal Shading Language leaves a nil texture's member functions
+  undefined, section 6.13.18). This is the one behaviour a correct program cannot see but a buggy one can.
+Elsewhere every path is as before: the relaxed lists are empty, the fallback is None, and robustness2, bresenhamLines and
+nullDescriptor are always enabled where the floor passes. Checked with cargo check --locked for aarch64-linux-android and for
+aarch64-apple-darwin; the time domains (DEVICE and CLOCK_MONOTONIC) could not be checked off the tablet, as vkjson does not
+list them.
+
+diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
+index 5fd0842..fa0505f 100644
+--- a/crates/metal2vulkan-runtime/src/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/arrays.rs
+@@ -321,6 +321,10 @@ pub(crate) struct Arrays {
+     pub(crate) compare: vk::Sampler,
+     /// Whether the sampled-texture array holds the second elements.
+     seconds: bool,
++    /// Whether the device enables `nullDescriptor`. An Android device may not (`floor::RELAXED_FEATURES`,
++    /// licensed-m2v-0002): then no null view is written, and an element no object owns is left unwritten or as its last owner
++    /// wrote it, which the partially bound bindings allow wherever no draw reads it.
++    null_descriptor: bool,
+     pub(crate) grants: Mutex<Grants>,
+     /// The sampler each sampler array's element at each index holds, plain, comparison and
+     /// integer texture, as last written: a default, or a sampler the index's owner holds, so a
+@@ -340,10 +344,11 @@ impl Arrays {
+         device: &ash::Device,
+         counters: &Counters,
+         seconds: bool,
++        null_descriptor: bool,
+     ) -> Result<Arrays, Error> {
+         let mut made = Made::default();
+         // SAFETY: the caller's contract; what was made is destroyed where a later step fails.
+-        let arrays = unsafe { made.make(device, counters, seconds) };
++        let arrays = unsafe { made.make(device, counters, seconds, null_descriptor) };
+         if arrays.is_err() {
+             // SAFETY: nothing else holds what was made.
+             unsafe { made.destroy(device, counters) };
+@@ -509,6 +514,11 @@ impl Arrays {
+             )
+             .dst_array_element(index),
+         ];
++        // Without `nullDescriptor` a null view is not written (licensed-m2v-0002).
++        let writes: Vec<vk::WriteDescriptorSet<'_>> = (writes.into_iter().zip(views))
++            .filter(|(_, view)| self.null_descriptor || *view != vk::BufferView::null())
++            .map(|(write, _)| write)
++            .collect();
+         // SAFETY: the caller's contract; the bindings are update-after-bind and
+         // update-unused-while-pending, so elements of other owners may be written meanwhile, and
+         // a null buffer view is a null descriptor under `nullDescriptor`.
+@@ -591,6 +601,11 @@ impl Arrays {
+             .image_view(view)
+             .image_layout(layout)];
+         let count = 1 + usize::from(storage.is_some());
++        // Without `nullDescriptor` a null view is not written (licensed-m2v-0002).
++        let keep = [
++            self.null_descriptor || view != vk::ImageView::null(),
++            self.null_descriptor || storage.is_some_and(|view| view != vk::ImageView::null()),
++        ];
+         let storage = [vk::DescriptorImageInfo::default()
+             .image_view(storage.unwrap_or_default())
+             .image_layout(vk::ImageLayout::GENERAL)];
+@@ -614,10 +629,14 @@ impl Arrays {
+             )
+             .dst_array_element(index),
+         ];
++        let writes: Vec<vk::WriteDescriptorSet<'_>> = (writes.into_iter().zip(keep).take(count))
++            .filter(|(_, keep)| *keep)
++            .map(|(write, _)| write)
++            .collect();
+         // SAFETY: the caller's contract; the bindings are update-after-bind and
+         // update-unused-while-pending, so elements of other owners may be written meanwhile, and
+         // a null image view is a null descriptor under `nullDescriptor`.
+-        unsafe { device.update_descriptor_sets(&writes[..count], &[]) };
++        unsafe { device.update_descriptor_sets(&writes, &[]) };
+     }
+ 
+     /// Writes texture `index`'s second element, the sampled-texture array's at `index` plus
+@@ -632,6 +651,9 @@ impl Arrays {
+         index: u32,
+         (view, layout): (vk::ImageView, vk::ImageLayout),
+     ) {
++        if !self.null_descriptor && view == vk::ImageView::null() {
++            return; // licensed-m2v-0002
++        }
+         let second = [vk::DescriptorImageInfo::default()
+             .image_view(view)
+             .image_layout(layout)];
+@@ -867,6 +889,18 @@ impl Arrays {
+         if views.is_empty() {
+             return;
+         }
++        if !self.null_descriptor && views.contains(&vk::ImageView::null()) {
++            // Without `nullDescriptor` (licensed-m2v-0002) only the runs of live views are written.
++            let mut at = 0;
++            for run in views.split(|&view| view == vk::ImageView::null()) {
++                if !run.is_empty() {
++                    // SAFETY: the caller's contract, for a part of its views.
++                    unsafe { self.write_storage(device, first + at as u32, run) };
++                }
++                at += run.len() + 1;
++            }
++            return;
++        }
+         let infos: Vec<vk::DescriptorImageInfo> = (views.iter())
+             .map(|&view| {
+                 vk::DescriptorImageInfo::default()
+@@ -977,6 +1011,7 @@ impl Made {
+         device: &ash::Device,
+         counters: &Counters,
+         seconds: bool,
++        null_descriptor: bool,
+     ) -> Result<Arrays, Error> {
+         let sampled = sampled_images(seconds);
+         let empty = vk::DescriptorSetLayoutCreateInfo::default();
+@@ -1055,7 +1090,7 @@ impl Made {
+         let compare = default(true)?;
+         self.compare = Some(compare);
+         // SAFETY: the set is the device's and no command buffer uses it yet.
+-        unsafe { fill(device, set, sampled, plain, compare) };
++        unsafe { fill(device, set, sampled, plain, compare, null_descriptor) };
+         Ok(Arrays {
+             empty,
+             layout,
+@@ -1064,6 +1099,7 @@ impl Made {
+             plain,
+             compare,
+             seconds,
++            null_descriptor,
+             grants: Mutex::new(Grants::new()),
+             samplers: Mutex::new(
+                 vec![[plain, compare, plain]; SAMPLER_ELEMENTS as usize].into_boxed_slice(),
+@@ -1176,6 +1212,7 @@ unsafe fn fill(
+     sampled: u32,
+     plain: vk::Sampler,
+     compare: vk::Sampler,
++    null_descriptor: bool,
+ ) {
+     let sampled = vec![
+         vk::DescriptorImageInfo::default()
+@@ -1235,6 +1272,11 @@ unsafe fn fill(
+             &texels,
+         ),
+     ];
++    // Without `nullDescriptor` (licensed-m2v-0002) only the samplers are written: the texture and texel-buffer arrays stay
++    // unwritten until an owner writes an element, as their partially bound bindings allow.
++    let writes: Vec<vk::WriteDescriptorSet<'_>> = (writes.into_iter())
++        .filter(|w| null_descriptor || w.descriptor_type == vk::DescriptorType::SAMPLER)
++        .collect();
+     // SAFETY: the caller's contract; a null image or buffer view is a null descriptor under
+     // `nullDescriptor`, and each sampler is the device's.
+     unsafe { device.update_descriptor_sets(&writes, &[]) };
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index b916b2f..5307333 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -332,6 +332,9 @@ pub(crate) struct Core {
+     /// A draw may read an attachment of its own pass through a texture
+     /// (`floor::Capabilities::attachment_reads`): through the feedback loop where `feedback_loop`
+     /// holds, else through a copy of the image into its shadow (`crate::shadow`).
++    /// Lines draw by Bresenham's rule, Metal's (`bresenhamLines`): always but on an Android device without it
++    /// (`floor::RELAXED_FEATURES`, licensed-m2v-0002), whose lines draw by its own rule.
++    pub(crate) bresenham: bool,
+     pub(crate) attachment_reads: bool,
+     /// Device creation enabled `linearColorAttachment` (`VK_NV_linear_color_attachment`, where
+     /// the device lists it): an opaque handle's surface plane whose format's `LINEAR` tiling
+@@ -654,8 +657,12 @@ impl Device {
+             .push_next(&mut vulkan11)
+             .push_next(&mut vulkan12)
+             .push_next(&mut vulkan13)
+-            .push_next(&mut robustness2)
+             .push_next(&mut line_rasterization);
++        // robustness2's structure goes in with its extension, which Android may leave off (`floor::relaxed_extension`,
++        // licensed-m2v-0002).
++        if capabilities.extensions.contains(&ash::ext::robustness2::NAME) {
++            features = features.push_next(&mut robustness2);
++        }
+         // An optional extension's structure goes in only where the extension is enabled.
+         let enabled = |name: &std::ffi::CStr| capabilities.extensions.contains(&name);
+         if enabled(ash::khr::shader_maximal_reconvergence::NAME) {
+@@ -992,6 +999,7 @@ impl Device {
+             fault,
+             indirect,
+             attachment_reads: capabilities.attachment_reads,
++            bresenham: capabilities.features.line_rasterization.bresenham_lines == vk::TRUE,
+             linear_attachments: (capabilities.features.linear_attachment).linear_color_attachment
+                 == vk::TRUE,
+             resolve_modes,
+@@ -1684,7 +1692,12 @@ unsafe fn objects(
+     // SAFETY: the device is live.
+     let made = unsafe { Done::new(device) }.and_then(|mut done| {
+         // SAFETY: the device is live, with the floor's features.
+-        let arrays = match unsafe { Arrays::new(device, counters, capabilities.attachment_reads) } {
++        let arrays = match unsafe { Arrays::new(
++                device,
++                counters,
++                capabilities.attachment_reads,
++                capabilities.features.robustness2.null_descriptor == vk::TRUE,
++            ) } {
+             Ok(arrays) => arrays,
+             Err(error) => {
+                 // SAFETY: the completion objects are unused.
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 66c8ab9..63fd52c 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -34,6 +34,48 @@ pub const DEVICE_EXTENSIONS: &[&CStr] = &[
+     ash::ext::line_rasterization::NAME,
+ ];
+ 
++/// Android (licensed-m2v-0002): the floor's features a phone GPU may lack for which the runtime and the translator
++/// have another form, or which only some functions need. On Android each is enabled where the device reports it and left off
++/// otherwise: the translator then checks an image read in the shader (no `robustImageAccess2`) and refuses by name a function
++/// that needs the rest (clip distances, tessellation point sizes, viewport indices, stores from a vertex function); lines draw
++/// by the device's own rule (no `bresenhamLines`); and an array element no object owns is left unwritten or as its last owner
++/// wrote it, never null (no `nullDescriptor`): every binding of set 1 is partially bound, so an element no draw reads needs no
++/// valid descriptor, and the Metal Shading Language leaves a nil texture's member functions undefined (section 6.13.18).
++/// Mali-G925, the Galaxy Tab S11's GPU, lacks all seven. Elsewhere the floor is unchanged.
++#[cfg(target_os = "android")]
++const RELAXED_FEATURES: &[&str] = &[
++    "null_descriptor",
++    "robust_image_access2",
++    "bresenham_lines",
++    "shader_clip_distance",
++    "shader_tessellation_and_geometry_point_size",
++    "multi_viewport",
++    "vertex_pipeline_stores_and_atomics",
++];
++#[cfg(not(target_os = "android"))]
++const RELAXED_FEATURES: &[&str] = &[];
++
++/// Whether `feature` is one Android enables only where the device reports it ([`RELAXED_FEATURES`]).
++fn relaxed_feature(feature: &Feature) -> bool {
++    RELAXED_FEATURES.contains(&feature.member)
++}
++
++/// Whether `extension` is one of [`DEVICE_EXTENSIONS`] Android enables only where the device lists it: `VK_EXT_robustness2`,
++/// whose two features are among [`RELAXED_FEATURES`] (licensed-m2v-0002).
++pub(crate) fn relaxed_extension(extension: &CStr) -> bool {
++    cfg!(target_os = "android") && extension == ash::ext::robustness2::NAME
++}
++
++/// The flags of the memory type Shared storage lives in on Android where no type has [`SHARED_MEMORY`]'s
++/// (licensed-m2v-0002): host-visible and host-coherent, uncached. Mali-G925 offers host memory that is coherent or cached,
++/// never both; Shared storage stays coherent, as Metal's is, and the host reads it more slowly.
++#[cfg(target_os = "android")]
++const SHARED_FALLBACK: Option<vk::MemoryPropertyFlags> = Some(vk::MemoryPropertyFlags::from_raw(
++    vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw() | vk::MemoryPropertyFlags::HOST_COHERENT.as_raw(),
++));
++#[cfg(not(target_os = "android"))]
++const SHARED_FALLBACK: Option<vk::MemoryPropertyFlags> = None;
++
+ /// The time domains the floor requires the device to calibrate together: its own clock, and the
+ /// host clock of [`host_time`](crate::host_time) ([`HOST_DOMAIN`](crate::HOST_DOMAIN)).
+ pub const TIME_DOMAINS: [vk::TimeDomainKHR; 2] =
+@@ -1322,6 +1364,7 @@ pub(crate) fn decide_for(device: &Queried, presentation: bool) -> Result<Capabil
+     for &extension in DEVICE_EXTENSIONS
+         .iter()
+         .filter(|&&extension| presentation || extension != ash::khr::swapchain::NAME)
++        .filter(|&&extension| !relaxed_extension(extension))
+     {
+         if !device
+             .extensions
+@@ -1338,9 +1381,17 @@ pub(crate) fn decide_for(device: &Queried, presentation: bool) -> Result<Capabil
+         .iter()
+         .any(|name| name.as_c_str() == ash::khr::portability_subset::NAME);
+     let portability: &[Feature] = if portability { PORTABILITY } else { &[] };
++    // On Android a structure of an extension the device does not list reports nothing, whatever its members read
++    // (licensed-m2v-0002).
++    let robustness2 = (device.extensions.iter()).any(|name| name.as_c_str() == ash::ext::robustness2::NAME);
+     for feature in REQUIRED.iter().chain(portability) {
+-        if *(feature.field)(&mut reported) == vk::TRUE {
++        let unlisted = cfg!(target_os = "android")
++            && feature.structure == feature!(@structure robustness2)
++            && !robustness2;
++        if *(feature.field)(&mut reported) == vk::TRUE && !unlisted {
+             *(feature.field)(&mut features) = vk::TRUE;
++        } else if relaxed_feature(feature) {
++            // Left off (RELAXED_FEATURES, licensed-m2v-0002).
+         } else {
+             missing.push(Missing::Feature {
+                 structure: feature.structure,
+@@ -1450,6 +1501,7 @@ pub(crate) fn decide_for(device: &Queried, presentation: bool) -> Result<Capabil
+         extensions: DEVICE_EXTENSIONS
+             .iter()
+             .filter(|&&extension| presentation || extension != ash::khr::swapchain::NAME)
++            .filter(|&&extension| !relaxed_extension(extension) || listed(extension))
+             .chain(
+                 OPTIONAL_EXTENSIONS
+                     .iter()
+@@ -1548,11 +1600,9 @@ pub(crate) fn choose(
+             .find(|(index, kind)| usable & (1 << index) != 0 && kind.property_flags.contains(flags))
+             .map(|(index, _)| index)
+     };
+-    match (
+-        first(PRIVATE_MEMORY),
+-        first(SHARED_MEMORY),
+-        first(RING_MEMORY),
+-    ) {
++    // Android takes SHARED_FALLBACK's type where none has SHARED_MEMORY's flags (licensed-m2v-0002).
++    let shared = first(SHARED_MEMORY).or_else(|| SHARED_FALLBACK.and_then(first));
++    match (first(PRIVATE_MEMORY), shared, first(RING_MEMORY)) {
+         (Some(private), Some(shared), Some(ring)) => Ok(MemoryTypes {
+             private,
+             shared,
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 73bc8c0..0af6680 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -1434,7 +1434,8 @@ impl RenderCompiled {
+         let mut line = vk::PipelineRasterizationLineStateCreateInfoEXT::default()
+             .line_rasterization_mode(vk::LineRasterizationModeEXT::BRESENHAM);
+         let draws_lines = topology == vk::PrimitiveTopology::LINE_LIST || raster.lines;
+-        if draws_lines && !lines_by_device_rule(fixed) {
++        // An Android device without `bresenhamLines` draws them by its own rule (licensed-m2v-0002).
++        if draws_lines && !lines_by_device_rule(fixed) && core.bresenham {
+             rasterization = rasterization.push_next(&mut line);
+         }
+         // The private sample mask, which the translator states (`GraphicsState::sample_mask`)

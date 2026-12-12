@@ -1,0 +1,9 @@
+DarwinDroid demo recordings (media/)
+
+The recordings in media/ were made on the test tablet. They show the DarwinDroid app and the user interface of macOS (wallpaper,
+icons, windows and apps) as it ran in the app.
+
+The macOS user interface shown in them belongs to Apple Inc. No licence to it is given here.
+
+As far as the recordings are the DarwinDroid contributors' own work, they may be copied and redistributed unchanged, together with
+this notice, to show what the project does.

@@ -1,0 +1,125 @@
+DroidVMDisplay: a swap and copy trace, and a switch for the early release of the swap on screen (diagnostics)
+
+Two sysctls, set at run time:
+  debug.droidvm_display_trace    bit 0: log each swap (swap ID, the desktop surface, the copy serial) and each copy (the surface and a
+                                 hash of its pixels, every 8th pixel of every 8th row), to see which framebuffer WindowServer draws
+                                 into and which it swaps; bit 1: each swap_wait call and its answer
+  debug.droidvm_display_release  1 (default): swap_wait answers done for the swap on screen once its copy is done (0002); 0: only once
+                                 a later swap replaces it, as for a display controller
+
+Applied to the macOS-DroidVM tree by avf/k27/build.sh, after 0002.
+
+--- a/overlay/kext/DroidVMDisplay/DroidVMDisplay.cpp
++++ b/overlay/kext/DroidVMDisplay/DroidVMDisplay.cpp
+@@ -33,9 +33,29 @@
+ #include <libkern/c++/OSNumber.h>
+ #include <libkern/c++/OSString.h>
+ #include <pexpert/device_tree.h>
++#include <sys/sysctl.h>
+ 
+ extern "C" task_t kernel_task;
+ extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);   // machine_routines.h declares it to the kernel's own files only
++
++// Diagnostics, set at run time (sysctl -w):
++//   debug.droidvm_display_trace    bit 0: log each swap (swap ID, desktop surface, copy serial) and each copy (surface, a hash of
++//                                  its pixels), to see which framebuffer WindowServer draws and which it swaps; bit 1: swap_wait
++//   debug.droidvm_display_release  1 (default): swap_wait answers done for the swap on screen once it is copied; 0: only once a
++//                                  later swap replaces it, as for a display controller
++// (Spelled out: the kernel's own SYSCTL_UINT marks a node permanent, which sysctl_register_oid refuses.)
++static unsigned gTrace = 0, gEarlyRelease = 1;
++static struct sysctl_oid sysctl__debug_droidvm_display_trace = {
++    .oid_parent = &sysctl__debug_children, .oid_number = OID_AUTO, .oid_kind = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2),
++    .oid_arg1 = &gTrace, .oid_arg2 = 0, .oid_name = "droidvm_display_trace", .oid_handler = sysctl_handle_int, .oid_fmt = "IU",
++    .oid_descr = "DroidVMDisplay swap and copy log", .oid_version = SYSCTL_OID_VERSION,
++};
++static struct sysctl_oid sysctl__debug_droidvm_display_release = {
++    .oid_parent = &sysctl__debug_children, .oid_number = OID_AUTO, .oid_kind = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2),
++    .oid_arg1 = &gEarlyRelease, .oid_arg2 = 0, .oid_name = "droidvm_display_release", .oid_handler = sysctl_handle_int,
++    .oid_fmt = "IU", .oid_descr = "DroidVMDisplay: the swap on screen is done once copied", .oid_version = SYSCTL_OID_VERSION,
++};
++static uint32_t traceID(const void *pointer) {return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(pointer) >> 4);}
+ 
+ // macOS 27's offsets. The addresses in these comments are those of the 26.5 collection where each was first found; k27/TODO.md
+ // names the same instruction of the same function in 27's.
+@@ -411,12 +431,16 @@
+         OSSafeReleaseNULL(fScanoutMap);
+         return false;
+     }
++    sysctl_register_oid(&sysctl__debug_droidvm_display_trace);
++    sysctl_register_oid(&sysctl__debug_droidvm_display_release);
+     IOLog("DroidVMDisplay: started, display %ux%u at %u Hz\n", display_width(), display_height(), fRefreshHz);
+     return true;
+ }
+ 
+ void DroidVMDisplay::stop(IOService *provider)
+ {
++    sysctl_unregister_oid(&sysctl__debug_droidvm_display_trace);
++    sysctl_unregister_oid(&sysctl__debug_droidvm_display_release);
+     IOMobileFramebufferLegacy::stop(provider);
+     stopCopies();
+     releaseSurfaceMaps();
+@@ -599,7 +623,10 @@
+ IOReturn DroidVMDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsigned int swapID, unsigned int options, unsigned int timeout)
+ {
+     IOReturn result = IOMobileFramebufferLegacy::swap_wait(client, swapID, options, timeout);
+-    if (result == kIOReturnBusy && (options & 0x7fffffffu) == 0 && swapID == at<uint32_t>(this, 7164) &&
++    if (gTrace & 2)
++        IOLog("DVT wait %u opt %#x = %#x last %u copied %llu/%llu\n", swapID, options, result, at<uint32_t>(this, 7164),
++              __atomic_load_n(&fCopyDone, __ATOMIC_ACQUIRE), __atomic_load_n(&fCopyAsked, __ATOMIC_ACQUIRE));
++    if (result == kIOReturnBusy && gEarlyRelease && (options & 0x7fffffffu) == 0 && swapID == at<uint32_t>(this, 7164) &&
+         __atomic_load_n(&fCopyDone, __ATOMIC_ACQUIRE) >= __atomic_load_n(&fCopyAsked, __ATOMIC_ACQUIRE)) {   // copied: free
+         fWaitReleased++;
+         return kIOReturnSuccess;
+@@ -843,6 +870,9 @@
+         if (!fGpu.ready())
+             waitForCopy();
+         requestCopy(surface, false, work);
++        if (gTrace & 1)
++            IOLog("DVT swap %u layers %#x s%08x serial %llu\n", at<uint32_t>(swap, 980), layers, traceID(surface),
++                  __atomic_load_n(&fCopyAsked, __ATOMIC_ACQUIRE));
+         if (surface != fShown) {
+             reinterpret_cast<OSObject *>(surface)->retain();
+             if (fShown)
+@@ -1288,6 +1318,8 @@
+         return;
+     }
+     uint64_t lit = 0, raw = 0, center = 0;
++    const bool hash = gTrace & 1;
++    uint32_t digest = 0;
+     fCursorUnderWidth = fCursorUnderHeight = 0;   // the copy covers the cursor drawn before, and what it saved goes stale
+     bool sample = !refresh;   // bring-up: the first frames and every 50th are logged, the last one goes into the periodic report
+     for (uint64_t y = 0; y < copyHeight; y++) {
+@@ -1298,6 +1330,9 @@
+             lap(fReadNs);
+             memcpy(line, fLine, copyWidth * 4);
+             lap(fWriteNs);
++            if (hash && !(y & 7))
++                for (uint64_t x = 0; x < copyWidth; x += 8)
++                    digest = digest * 31 + fLine[x];
+             continue;
+         }
+         if (format == kFormatB3A8) {   // blue in the low bits, as BGR10A2
+@@ -1316,6 +1351,9 @@
+             lap(fConvertNs);
+             memcpy(line, fLine, copyWidth * 4);
+             lap(fWriteNs);
++            if (hash && !(y & 7))
++                for (uint64_t x = 0; x < copyWidth; x += 8)
++                    digest = digest * 31 + fLine[x];
+             continue;
+         }
+         memcpy(fRow, source, copyWidth * 8);
+@@ -1335,8 +1373,13 @@
+         lap(fConvertNs);
+         memcpy(line, fLine, copyWidth * 4);
+         lap(fWriteNs);
++        if (hash && !(y & 7))
++            for (uint64_t x = 0; x < copyWidth; x += 8)
++                digest = digest * 31 + fLine[x];
+     }
+     memory->complete();
++    if (hash)
++        IOLog("DVT copy s%08x%s hash %08x\n", traceID(surface), refresh ? " refresh" : "", digest);
+     fShownWidth = width;
+     fShownHeight = height;
+     fShownCopyWidth = copyWidth;

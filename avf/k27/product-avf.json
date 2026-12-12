@@ -1,0 +1,98 @@
+{
+ "name": "avf",
+ "comment": "macOS-DroidVM's k27 product (configs/product-k27.json) for the Android AVF VM: Apple's inputs are the vma2 kernel collection, its DeviceTree, the trust caches k27 bundles and the OS and cryptex images make-macos-disk.py builds the macOS disk from (avf/disk), and the native kexts only the platform ones plus ARMPlatformStandIn (k27/try.sh adds it with MACOS_DISPLAY; without it AppleARMPlatform stays in the collection and brings RTBuddy, which needs 27's coprocessor logging the kernel lacks: kc-build27 stops at _os_log_coprocessor_with_handle). Copied to the workspace as configs/product-avf.json; product.py --product avf inputs|kernel|kexts|kc. AVF has no MSI (no MACOS_PCIE), no display, GPU, sound or input devices for a shell-started VM. For the GUI (avf/README.md): DroidVMDisplay (IOMobileFramebuffer over the firmware's framebuffer; matches only the ADT's /arm-io/display, make-avf-boot.py --display), DroidVMEthernet (a deviceless en0, which IOTimeSync and so WindowServer wait for) AVFAccelerator (a GPU-less IOAccelerator for the software Metal device avf/metal/AVFSoftMetal.bundle) and AVFInput (the app's virtio-input touch screen and keyboard on the CAM bus, polled). AVFVsock: the virtio-vsock function on the CAM bus as the transport of XNU's AF_VSOCK sockets, polled (avf/docs/reports/vsock-channel.md). AVFBattery: a kernel power source (IOPMPowerSource) that ddpowerd fills with the tablet's battery (avf/docs/reports/battery.md).",
+ "tag": "27.2",
+ "ipsw": "configs/macos-27.2-26B8125.json",
+ "inputs": {
+  "ipsws": [
+   {
+    "profile": "configs/macos-27.2-26B8125.json",
+    "inventory": "inventory",
+    "identity": "k114sap",
+    "members": [
+     {
+      "component": "StaticTrustCache",
+      "to": "141-64992-076.dmg.aea.trustcache"
+     },
+     {
+      "component": "Cryptex1,SystemTrustCache",
+      "to": "141-64957-077.dmg.aea.trustcache"
+     },
+     {
+      "component": "Cryptex1,AppTrustCache",
+      "to": "app-cryptex/141-64745-077.dmg.trustcache"
+     },
+     {
+      "component": "Cryptex1,AppOS",
+      "to": "app-cryptex/141-64745-077.dmg"
+     },
+     {
+      "component": "Cryptex1,SystemOS",
+      "to": "dec/141-64957-077.dmg",
+      "aea": true
+     },
+     {
+      "component": "OS",
+      "to": "os.raw",
+      "aea": true
+     }
+    ]
+   },
+   {
+    "profile": "configs/macos-27.2-26B123.json",
+    "inventory": "inventory-26B123",
+    "identity": "vma2macosap",
+    "members": [
+     {
+      "component": "KernelCache",
+      "to": "kernelcache.release.vma2"
+     },
+     {
+      "component": "DeviceTree",
+      "to": "DeviceTree.vma2macosap.im4p"
+     }
+    ]
+   }
+  ],
+  "kernel_collection": "kernelcache.release.vma2",
+  "trust_bundle": [
+   "141-64992-076.dmg.aea.trustcache",
+   "141-64957-077.dmg.aea.trustcache",
+   "app-cryptex/141-64745-077.dmg.trustcache"
+  ]
+ },
+ "kc": {
+  "source": "out/kc/kc27.bin",
+  "kernel": "out/k27/kernel-k27.macho",
+  "output": "out/k27/kc-k27.bin",
+  "keep": "configs/kc-keep.txt"
+ },
+ "env": {
+  "MACOS_TAG": "27.2",
+  "MACOS_DATA_PCI": "1",
+  "MACOS_LP_SIP0": "0x2",
+  "MACOS_BOOT_MANIFEST_HASH": "1",
+  "NATIVE": "overlay/kext/NativeAES.json overlay/kext/ARMPlatformStandIn.json overlay/kext/AVFVirtioBlock.json overlay/kext/AVFDisplayLink.json overlay/kext/DroidVMEthernet.json overlay/kext/DroidVMDisplay.json overlay/kext/AVFAccelerator.json overlay/kext/AVFInput.json overlay/kext/AVFVsock.json overlay/kext/AVFBattery.json"
+ },
+ "kernel_args": [
+  "serial=3",
+  "-noprogress",
+  "vm_compression_limit=1572864",
+  "rootauth=0"
+ ],
+ "kexts": [
+  "bash k27/build-platform-cpu.sh",
+  "bash k27/build-platform-rtc.sh",
+  "bash k27/build-native-aes.sh",
+  "python3 scripts/build-native-kext.py ARMPlatformStandIn overlay/kext/ARMPlatformStandIn.cpp overlay/kext/NativeKextGlue.cpp --obj k27-obj",
+  "python3 scripts/build-native-kext.py AVFVirtioBlock overlay/kext/AVFVirtioBlock/AVFVirtioBlock.cpp overlay/kext/NativeKextGlue.cpp --obj k27-obj -I $PWD/out/x12377/storage-abi/include -I $PWD/out/x12377/xnu-m/osfmk -D U:TARGET_OS_OSX -D TARGET_OS_OSX=1",
+  "python3 scripts/build-native-kext.py AVFDisplayLink overlay/kext/AVFDisplayLink/AVFDisplayLink.cpp overlay/kext/NativeKextGlue.cpp --obj k27-obj -I $PWD/out/x12377/xnu-m/osfmk",
+  "python3 scripts/build-native-kext.py DroidVMEthernet overlay/kext/DroidVMEthernet.cpp overlay/kext/NativeKextGlue.cpp --obj k27-obj -I $PWD/out/x12377/inc-net -I $PWD/overlay/droidvm/drivers/NativeVirtioBlock",
+  "python3 scripts/build-droidvm-gpu.py --export-only",
+  "bash k27/build-native-display.sh",
+  "python3 scripts/build-native-kext.py AVFAccelerator overlay/kext/AVFAccelerator/AVFAccelerator.cpp overlay/kext/NativeKextGlue.cpp --obj k27-obj -I $PWD/out/x12377/inc-gfx",
+  "python3 scripts/build-native-kext.py AVFInput overlay/kext/AVFInput/AVFInput.cpp overlay/kext/NativeKextGlue.cpp --obj k27-obj -I $PWD/out/x12377/inc-hid -I $PWD/overlay/kext/AVFVirtioBlock -I $PWD/toolchains/sdks/MacOSX26.1.sdk/System/Library/Frameworks/Kernel.framework/Headers",
+  "python3 scripts/build-native-kext.py AVFVsock overlay/kext/AVFVsock/AVFVsock.cpp overlay/kext/NativeKextGlue.cpp --obj k27-obj -I $PWD/out/x12377/xnu-m/osfmk",
+  "python3 scripts/build-native-kext.py AVFBattery overlay/kext/AVFBattery/AVFBattery.cpp overlay/kext/NativeKextGlue.cpp --obj k27-obj -I $PWD/out/x12377/xnu-m/osfmk"
+ ]
+}

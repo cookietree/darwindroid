@@ -1,0 +1,19 @@
+SPDX-License-Identifier: MIT
+Bridge selftest: print the whole failure or note text on stderr (applies to AdrenoMetal bfb49d4 after bridge/patches
+0001-0014, 0096 and licensed-bridge-0001/0002). NmbSelftest.message keeps 95 bytes, which cut the first licensed run's
+BelowFloor list on the Tab S11 off after "missing: [Exte". Where stderr goes to logcat, the full text now appears there as
+"stderr: nmb_selftest: ..." before the result lines.
+
+diff --git a/bridge/NativeMetalBridge.rs b/bridge/NativeMetalBridge.rs
+index cf21f5c..27dd7a8 100644
+--- a/bridge/NativeMetalBridge.rs
++++ b/bridge/NativeMetalBridge.rs
+@@ -146,6 +146,8 @@ impl Run<'_> {
+     /// Leaves `why` in out->message (truncated, NUL-terminated) without failing the run.
+     fn note(&mut self, why: impl std::fmt::Display) {
+         let text = format!("{why}");
++        // The whole text on stderr, which the Android shim sends to logcat: message holds 95 bytes of it.
++        eprintln!("nmb_selftest: {text}");
+         let n = text.len().min(self.out.message.len() - 1);
+         self.out.message[..n].copy_from_slice(&text.as_bytes()[..n]);
+         self.out.message[n] = 0;

@@ -1,0 +1,143 @@
+SPDX-License-Identifier: MIT
+NativeMetal bridge selftest: run where host pages cannot be imported, and time each QuartzCore pipeline (applies to
+AdrenoMetal bfb49d4 after licensed-bridge-0001).
+The stock selftest returns at step 0x6505 (import: render into host pages imported without a copy) when the import
+fails, before step 0x6506, the QuartzCore library translation that phase 0 exists to measure. In bfb49d4 that import
+always fails off Darwin, because Buffer::import first makes a stable alias of the pages with HostMapping::alias
+(mach_vm_remap), and on the Tab S11 it would fail anyway, because Mali has no VK_EXT_external_memory_host. The app
+renderer never imports host pages (it copies), so a failure to make the buffer is now recorded instead (import_bad =
+0xffffffff, the reason left in message through a new Run::note, stage still 0) and the run continues. Unlike 9a9da56,
+where the runtime returns a typed Error::Unsupported, bfb49d4's Buffer::import returns a String, so any buffer-creation
+error counts as a skip here; a failure later in the step (texture over the buffer, render, readback) still fails it as
+before. With NMB_LIST set the QuartzCore step also prints, on stderr, every kernel and vertex/fragment pair that did
+compile with its pipeline creation time in milliseconds (failures were already printed), which gives the per-shader
+compile cost on Mali. NativeMetalBridge.h documents the sentinel; the struct layout and the C ABI are unchanged.
+
+diff --git a/bridge/NativeMetalBridge.h b/bridge/NativeMetalBridge.h
+index 7d6bbf0..3ad7be8 100644
+--- a/bridge/NativeMetalBridge.h
++++ b/bridge/NativeMetalBridge.h
+@@ -11,12 +11,12 @@ struct NmbSelftest {
+     uint32_t stage;              /* 0 when every step ran, else the failing step's marker (0x6501..0x6506) */
+     uint32_t compute_bad;        /* wrong outputs of 1000 */
+     uint32_t render_bad;         /* wrong texels of 64 (8x8) */
+-    uint32_t import_bad;         /* wrong texels of 4096 (64x64 over imported host pages) */
++    uint32_t import_bad;         /* wrong texels of 4096 (64x64 over imported host pages); 0xffffffff: skipped, no buffer over host pages here (reason in message) */
+     uint32_t qc_functions;
+     uint32_t qc_kernels_ok, qc_kernels_failed;
+     uint32_t qc_pairs_ok, qc_pairs_failed;
+     uint32_t reserved;
+-    char message[96];
++    char message[96];            /* the failing step's reason, or a note (import skipped) when stage is 0 */
+ };
+ /* Markers: 0x6501 device, 0x6502 fixture library, 0x6503 compute, 0x6504 render, 0x6505 import, 0x6506 QuartzCore, 0x650f done. */
+ uint32_t nmb_selftest(const char *loader, const char *cache_dir, const uint8_t *quartzcore, size_t quartzcore_bytes,
+diff --git a/bridge/NativeMetalBridge.rs b/bridge/NativeMetalBridge.rs
+index fb96091..cf21f5c 100644
+--- a/bridge/NativeMetalBridge.rs
++++ b/bridge/NativeMetalBridge.rs
+@@ -140,11 +140,15 @@ impl Run<'_> {
+     }
+     fn fail(&mut self, marker: u32, why: impl std::fmt::Display) -> u32 {
+         self.out.stage = marker;
++        self.note(why);
++        marker
++    }
++    /// Leaves `why` in out->message (truncated, NUL-terminated) without failing the run.
++    fn note(&mut self, why: impl std::fmt::Display) {
+         let text = format!("{why}");
+         let n = text.len().min(self.out.message.len() - 1);
+         self.out.message[..n].copy_from_slice(&text.as_bytes()[..n]);
+         self.out.message[n] = 0;
+-        marker
+     }
+ }
+ 
+@@ -303,9 +307,17 @@ fn render(device: &Device, library: &crate::library::Library) -> Result<u32, Str
+     Ok(wrong_texels(bytes, (SIDE * 4) as usize, SIDE as usize))
+ }
+ 
++/// What the import step found: the wrong texels, or why no buffer could be made over the host pages (off Darwin the bridge's
++/// stable host alias, HostMapping::alias, needs the Darwin VM API; a device without VK_EXT_external_memory_host, such as Mali's
++/// driver, imports no host pages either).
++enum Imported {
++    Checked(u32),
++    Unsupported(String),
++}
++
+ /// The IOSurface path without an IOSurface: page-aligned host pages imported without a copy (the kernel pins them, Turnip maps
+ /// them into the GPU), a linear render target over them, CPU caches cleaned before and invalidated after the GPU's use.
+-fn import(device: &Device, library: &crate::library::Library) -> Result<u32, String> {
++fn import(device: &Device, library: &crate::library::Library) -> Result<Imported, String> {
+     const SIDE: u64 = 64;
+     const ROW: u64 = 256;
+     let bytes = (ROW * SIDE) as usize;
+@@ -321,8 +333,10 @@ fn import(device: &Device, library: &crate::library::Library) -> Result<u32, Str
+         unsafe { std::ptr::write_bytes(pages as *mut u8, 0x5a, bytes) };
+         // SAFETY: the mapping is writable, page aligned and outlives the buffer (dropped before the unmap).
+         // SAFETY: as above, for `bytes` bytes.
+-        let buffer = unsafe { Buffer::import(device, NonNull::new(pages as *mut u8).ok_or("null")?, bytes as u64, ResourceOptions::shared(), None) }
+-            .map_err(|e| format!("no-copy buffer: {e:?}"))?;
++        let buffer = match unsafe { Buffer::import(device, NonNull::new(pages as *mut u8).ok_or("null")?, bytes as u64, ResourceOptions::shared(), None) } {
++            Ok(buffer) => buffer,
++            Err(why) => return Ok(Imported::Unsupported(why)),
++        };
+         let mut texture = TextureDescriptor::texture_2d(PixelFormat::RGBA8Unorm, SIDE, SIDE, false);
+         texture.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+         texture.resource_options = ResourceOptions::shared();
+@@ -337,7 +351,7 @@ fn import(device: &Device, library: &crate::library::Library) -> Result<u32, Str
+         let bad = wrong_texels(view, ROW as usize, SIDE as usize);
+         drop(target);
+         drop(buffer);
+-        Ok(bad)
++        Ok(Imported::Checked(bad))
+     })();
+     // SAFETY: the buffer and texture over the pages are gone.
+     unsafe { libc::munmap(pages, bytes) };
+@@ -381,8 +395,14 @@ fn quartzcore(run: &mut Run, device: &Device, bytes: &[u8]) -> Result<(), String
+         }
+         match function.function_type() {
+             Ok(metal2vulkan::metal::FunctionType::Kernel) => {
++                let started = std::time::Instant::now();
+                 match crate::pipelines::compute(device, &metal2vulkan::pipeline::ComputePipelineDescriptor::new(StageSource::Function(function.function_descriptor()))) {
+-                    Ok(_) => run.out.qc_kernels_ok += 1,
++                    Ok(_) => {
++                        run.out.qc_kernels_ok += 1;
++                        if list {
++                            eprintln!("kernel {name}: ok {} ms", started.elapsed().as_millis());
++                        }
++                    }
+                     Err(e) => {
+                         run.out.qc_kernels_failed += 1;
+                         if list {
+@@ -408,8 +428,14 @@ fn quartzcore(run: &mut Run, device: &Device, bytes: &[u8]) -> Result<(), String
+         let mut descriptor = RenderPipelineDescriptor::new(StageSource::Function(vertex.function_descriptor()));
+         descriptor.fragment = Some(StageSource::Function(fragment.function_descriptor()));
+         descriptor.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::BGRA8Unorm));
++        let started = std::time::Instant::now();
+         match crate::pipelines::render(device, &descriptor) {
+-            Ok(_) => run.out.qc_pairs_ok += 1,
++            Ok(_) => {
++                run.out.qc_pairs_ok += 1;
++                if list {
++                    eprintln!("pair {vname} {fname}: ok {} ms", started.elapsed().as_millis());
++                }
++            }
+             Err(e) => {
+                 run.out.qc_pairs_failed += 1;
+                 if list {
+@@ -444,7 +470,13 @@ fn selftest(run: &mut Run, loader: &CStr, cache: &CStr, qc: &[u8]) -> u32 {
+     }
+     run.step(0x6505);
+     match import(&device, &library) {
+-        Ok(bad) => run.out.import_bad = bad,
++        Ok(Imported::Checked(bad)) => run.out.import_bad = bad,
++        // Not a failure of the device's rendering: recorded (import_bad = 0xffffffff, the reason in message, stage stays 0) and
++        // the QuartzCore step still runs.
++        Ok(Imported::Unsupported(why)) => {
++            run.out.import_bad = u32::MAX;
++            run.note(format!("import skipped: {why}"));
++        }
+         Err(why) => return run.fail(0x6505, why),
+     }
+     if !qc.is_empty() {

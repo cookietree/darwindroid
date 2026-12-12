@@ -1,0 +1,33 @@
+SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+metal2vulkan runtime: number threads on Android as on Linux (applies to metal2vulkan 87a869f, the development
+branch, after AdrenoMetal bfb49d4's bridge/patches 0001-0014 and 0096). counters.rs asks the OS for the calling thread's
+id (gettid on Linux) when a runtime thread starts and keeps it in a slot of Gauges::threads; Rust names Android target_os =
+"android", not "linux", so an Android build took the "any other OS" branch and got 0 for every thread, which made all
+runtime threads share slot 0 of the thread gauge. Android has the same gettid syscall, so the Linux branch now covers it.
+This is the only Linux-only code in the fork's runtime outside its tests: the host-memory Linux paths (/proc/self/maps,
+process_vm_readv, memfd, dma-buf) that steelbrain/metal2vulkan 555b13d plus AdrenoMetal's 0046 carry do not exist in this
+fork. Checked with cargo +nightly-2026-11-03 check --target
+aarch64-linux-android and a dev build linked with rust-lld against stub bionic libraries.
+
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index b46f07b..33b11e6 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -3598,7 +3598,7 @@ impl Drop for ThreadSlot {
+ /// The calling thread's id as the OS numbers it: Linux's `gettid`, the Apple platforms'
+ /// `pthread_threadid_np`, Windows' `GetCurrentThreadId`; 0 on any other.
+ fn os_thread_id() -> u64 {
+-    #[cfg(target_os = "linux")]
++    #[cfg(any(target_os = "linux", target_os = "android"))]
+     {
+         // SAFETY: `gettid` takes no argument and cannot fail.
+         unsafe { libc::syscall(libc::SYS_gettid) as u64 }
+@@ -3615,7 +3615,7 @@ fn os_thread_id() -> u64 {
+         // SAFETY: it takes no argument and cannot fail.
+         u64::from(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() })
+     }
+-    #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
++    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows)))]
+     {
+         0
+     }

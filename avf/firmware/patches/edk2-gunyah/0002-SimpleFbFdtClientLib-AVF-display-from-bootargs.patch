@@ -1,0 +1,201 @@
+diff --git a/GunyahPkg/Library/SimpleFbFdtClientLib/SimpleFbFdtClientLib.c b/GunyahPkg/Library/SimpleFbFdtClientLib/SimpleFbFdtClientLib.c
+index 03ba995..d77f7be 100644
+--- a/GunyahPkg/Library/SimpleFbFdtClientLib/SimpleFbFdtClientLib.c
++++ b/GunyahPkg/Library/SimpleFbFdtClientLib/SimpleFbFdtClientLib.c
+@@ -10,6 +10,7 @@
+ #include <Uefi.h>
+ 
+ #include <Library/BaseLib.h>
++#include <Library/BaseMemoryLib.h>
+ #include <Library/DebugLib.h>
+ #include <Library/PcdLib.h>
+ #include <Library/UefiBootServicesTableLib.h>
+@@ -77,6 +78,168 @@ ReadPropertyInFdt(
+ }
+ 
+ 
++/* AVF display (avf/app/README.md). The Android app that launches the VM asks for a display with
++   "darwindroid.fb=WIDTHxHEIGHT" on the kernel command line (crosvm --params, /chosen/bootargs). The
++   framebuffer is ordinary guest RAM, reserved here so that the OS keeps out of it, and published as
++   the GOP; DarwinBoot hands it to XNU, and the guest's AVFDisplayLink kext sends what changes in it
++   to the app over a virtio console. (Shared memory mapped into the guest would be simpler, but
++   GenieZone takes a single guest memory region per VM: crosvm's file-backed mappings fail with
++   EFAULT.) A VM started by `vm run` has no such argument and no display. */
++#define AVF_DISPLAY_ARG        "darwindroid.fb="
++#define AVF_DISPLAY_MAX_SIDE   4096
++
++STATIC
++CONST CHAR8 *
++AvfParseNumber (
++  IN  CONST CHAR8  *Text,
++  IN  CONST CHAR8  *End,
++  OUT UINT32       *Value
++  )
++{
++  UINT32  Number;
++  UINTN   Digits;
++
++  Number = 0;
++  for (Digits = 0; Text < End && *Text >= '0' && *Text <= '9' && Digits < 5; Text++, Digits++) {
++    Number = Number * 10 + (UINT32)(*Text - '0');
++  }
++  *Value = Number;
++  return Digits ? Text : NULL;
++}
++
++/* The framebuffer goes into the lowest free run of RAM, in whole 2 MiB blocks.
++
++   DarwinBoot puts the kernel's window into the first free run that holds it and, with
++   /chosen/darwinboot-memory-limit, gives the kernel all RAM from there up. A framebuffer anywhere above
++   the window is then free memory to XNU: it handed the pages out and panicked on the display mapping
++   (pmap_assert_free). Below the window the kernel never touches it, as with a framebuffer outside DRAM.
++   Whole blocks keep page attribute changes off the neighbours: a framebuffer allocated among the DXE
++   images made ConPlatformDxe fault on its own code (instruction permission fault) once the GOP was up. */
++STATIC
++EFI_STATUS
++AvfAllocateLow (
++  IN  UINTN                 Bytes,
++  OUT EFI_PHYSICAL_ADDRESS  *Base
++  )
++{
++  EFI_MEMORY_DESCRIPTOR  *Map;
++  EFI_MEMORY_DESCRIPTOR  *Entry;
++  UINTN                  MapSize;
++  UINTN                  Key;
++  UINTN                  DescriptorSize;
++  UINT32                 Version;
++  UINTN                  Offset;
++  EFI_PHYSICAL_ADDRESS   Candidate;
++  EFI_PHYSICAL_ADDRESS   RunEnd;
++  EFI_PHYSICAL_ADDRESS   Lowest;
++  EFI_STATUS             Status;
++
++  Bytes   = ALIGN_VALUE (Bytes, SIZE_2MB);
++  MapSize = 0;
++  Status  = gBS->GetMemoryMap (&MapSize, NULL, &Key, &DescriptorSize, &Version);
++  if (Status != EFI_BUFFER_TOO_SMALL) {
++    return EFI_DEVICE_ERROR;
++  }
++
++  MapSize += 8 * DescriptorSize;   // the pool allocation can split a descriptor
++  Status   = gBS->AllocatePool (EfiBootServicesData, MapSize, (VOID **)&Map);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  Status = gBS->GetMemoryMap (&MapSize, Map, &Key, &DescriptorSize, &Version);
++  Lowest = MAX_UINT64;
++  for (Offset = 0; !EFI_ERROR (Status) && Offset + DescriptorSize <= MapSize; Offset += DescriptorSize) {
++    Entry = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + Offset);
++    if (Entry->Type != EfiConventionalMemory) {
++      continue;
++    }
++
++    Candidate = ALIGN_VALUE (Entry->PhysicalStart, SIZE_2MB);
++    RunEnd    = Entry->PhysicalStart + EFI_PAGES_TO_SIZE (Entry->NumberOfPages);
++    if ((Candidate < RunEnd) && (RunEnd - Candidate >= Bytes) && (Candidate < Lowest)) {
++      Lowest = Candidate;
++    }
++  }
++
++  gBS->FreePool (Map);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  if (Lowest == MAX_UINT64) {
++    return EFI_OUT_OF_RESOURCES;
++  }
++
++  *Base = Lowest;
++  return gBS->AllocatePages (AllocateAddress, EfiReservedMemoryType, EFI_SIZE_TO_PAGES (Bytes), Base);
++}
++
++STATIC
++VOID
++AvfDisplayProbe (
++  IN FDT_CLIENT_PROTOCOL  *FdtClient
++  )
++{
++  INT32                 Chosen;
++  CONST CHAR8           *Args;
++  CONST CHAR8           *End;
++  CONST CHAR8           *At;
++  UINT32                Size;
++  UINT32                Width;
++  UINT32                Height;
++  UINT32                Stride;
++  UINTN                 Length;
++  EFI_PHYSICAL_ADDRESS  Base;
++  EFI_STATUS            Status;
++
++  if (EFI_ERROR (FdtClient->GetOrInsertChosenNode (FdtClient, &Chosen)) ||
++      EFI_ERROR (FdtClient->GetNodeProperty (FdtClient, Chosen, "bootargs", (CONST VOID **)&Args, &Size)) ||
++      (Size == 0))
++  {
++    return;
++  }
++
++  End    = Args + Size;
++  Length = sizeof (AVF_DISPLAY_ARG) - 1;
++  for (At = Args; At + Length <= End; At++) {
++    if (((At == Args) || (At[-1] == ' ')) && (CompareMem (At, AVF_DISPLAY_ARG, Length) == 0)) {
++      break;
++    }
++  }
++
++  if (At + Length > End) {
++    return;
++  }
++
++  At = AvfParseNumber (At + Length, End, &Width);
++  if ((At == NULL) || (At >= End) || ((*At != 'x') && (*At != 'X'))) {
++    DEBUG ((DEBUG_ERROR, "%a: malformed %a argument\n", __func__, AVF_DISPLAY_ARG));
++    return;
++  }
++
++  At = AvfParseNumber (At + 1, End, &Height);
++  if ((At == NULL) || (Width < 320) || (Height < 200) || (Width > AVF_DISPLAY_MAX_SIDE) ||
++      (Height > AVF_DISPLAY_MAX_SIDE))
++  {
++    DEBUG ((DEBUG_ERROR, "%a: unusable display size %ux%u\n", __func__, Width, Height));
++    return;
++  }
++
++  Stride = Width * SIMPLEFB_BYTES_PER_PIXEL;
++  Status = AvfAllocateLow ((UINTN)Stride * Height, &Base);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "%a: no memory for a %ux%u framebuffer: %r\n", __func__, Width, Height, Status));
++    return;
++  }
++
++  PcdSet64S (PcdFrameBufferBaseAddress, Base);
++  PcdSet32S (PcdFrameBufferWidth, Width);
++  PcdSet32S (PcdFrameBufferHeight, Height);
++  PcdSet32S (PcdFrameBufferStride, Stride);
++  DEBUG ((DEBUG_WARN, "%a: AVF display %ux%u at 0x%Lx\n", __func__, Width, Height, Base));
++}
++
+ RETURN_STATUS
+ EFIAPI
+ SimpleFbFdtClientLibConstructor (
+@@ -107,6 +270,7 @@ SimpleFbFdtClientLibConstructor (
+       "%a: No 'simple-framebuffer' compatible DT node found\n",
+       __func__
+       ));
++    AvfDisplayProbe (FdtClient);
+     return EFI_SUCCESS;
+   }
+ 
+diff --git a/GunyahPkg/Library/SimpleFbFdtClientLib/SimpleFbFdtClientLib.inf b/GunyahPkg/Library/SimpleFbFdtClientLib/SimpleFbFdtClientLib.inf
+index 9010069..703a443 100644
+--- a/GunyahPkg/Library/SimpleFbFdtClientLib/SimpleFbFdtClientLib.inf
++++ b/GunyahPkg/Library/SimpleFbFdtClientLib/SimpleFbFdtClientLib.inf
+@@ -26,6 +26,7 @@
+ 
+ [LibraryClasses]
+   BaseLib
++  BaseMemoryLib
+   DebugLib
+   PcdLib
+   UefiBootServicesTableLib

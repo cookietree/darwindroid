@@ -1,0 +1,12 @@
+{
+  "name": "darwindroid_macos",
+  "kernel": "/data/local/tmp/darwindroid/edk2.fd",
+  "disks": [
+    { "image": "/data/local/tmp/darwindroid/boot.img", "writable": true },
+    { "image": "/data/local/tmp/darwindroid/macos.img", "writable": true }
+  ],
+  "protected": false,
+  "memory_mib": 4096,
+  "console_input_device": "ttyS0",
+  "platform_version": "~1.0"
+}

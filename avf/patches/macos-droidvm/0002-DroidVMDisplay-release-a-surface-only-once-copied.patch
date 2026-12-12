@@ -1,0 +1,290 @@
+DroidVMDisplay: release a swapped surface only once it is copied (no GPU)
+
+Without the virtio-gpu, WindowServer composites on the CPU into the surfaces it swaps and draws its next frame into whichever
+surface the display has released. DroidVMDisplay's swap_wait answers success for the swap on screen (WindowServer otherwise waited
+a display update for each frame), so WindowServer drew into the surface on screen while it was still being copied, and the
+refresh copies (ticks 1, 2, 4, 8, 16 and 30 after a swap, and every cursor move with the software cursor) copied it again while it
+was being painted: the app showed each frame being drawn, background first, and a still screen flickered back to older pictures.
+
+With no virtio-gpu:
+  - swap_wait answers success for the swap on screen only once its copy is done (serials fCopyAsked, fCopyDone);
+  - a swap waits (at most 100 ms) for a copy still reading a surface before it completes, since completing releases the previous one;
+  - no refresh copies: a CPU-composited surface is whole when it is swapped;
+  - the software cursor keeps the scanout under the glyph and puts it back when it moves, on the copy thread, instead of copying
+    the whole desktop surface again at each move.
+
+Applied to the macOS-DroidVM tree by avf/k27/build.sh, after 0001.
+
+--- a/overlay/kext/DroidVMDisplay/DroidVMDisplay.cpp
++++ b/overlay/kext/DroidVMDisplay/DroidVMDisplay.cpp
+@@ -221,12 +221,14 @@
+     bool fSoftCursor;   // no virtio-gpu cursor plane (Android AVF): copySurface blends the cursor into the scanout
+     uint64_t fCursorUpdates, fCursorMoves;
+     void copySurface(IOSurface *, bool refresh = false);
+-    void drawSoftCursor(IOSurface *, uint64_t width, uint64_t height);
++    void drawSoftCursor();
++    void eraseSoftCursor();
+     bool scanOut(IOSurface *);
+     struct ScanoutResource;
+     ScanoutResource *scanoutResource(IOSurface *, uint32_t format);
+     bool releaseResource(ScanoutResource &);
+     void requestCopy(IOSurface *, bool refresh, uint64_t work = 0);
++    void waitForCopy();
+     void copyLoop();
+     static void copyThreadMain(void *, wait_result_t);
+     const uint8_t *surfaceBytes(IOSurface *, IOMemoryDescriptor *);
+@@ -304,6 +306,22 @@
+     IOSurface *fCopyNext;             // retained; the next surface to copy
+     bool fCopyRefresh, fCopyStop, fCopyThreadDone;
+     uint64_t fCopiesSkipped;
++    // Without the virtio-gpu, WindowServer composites on the CPU into the surfaces it swaps, and draws its next frame into whichever
++    // the display has released, the one on screen too once swap_wait says so. A copy of a surface WindowServer had begun drawing
++    // into showed the frame being painted, background first (each window redrawn from nothing, a still screen flickering back to
++    // an old picture). So a swap's surface is released only once copied: swap_wait answers busy for the swap on screen until its
++    // copy is done (fCopyAsked, fCopyDone: serials of the swaps' copies), a swap that would release the previous surface waits
++    // for a copy still reading it (fCopying), and the surface on screen is not copied again (no refresh, the cursor below).
++    uint64_t fCopyAsked, fCopyDone, fCopyNextSerial;
++    IOSurface *fCopying;              // the surface the copy thread is reading, while it does
++    uint64_t fCopyWaits, fCopyWaitNs;   // swaps that waited for a copy of the previous surface, and how long
++    // The software cursor: the scanout under the glyph is kept when it is drawn and put back when it moves (on the copy thread,
++    // fCursorRedraw), instead of copying the whole desktop surface again at each move.
++    uint32_t *fCursorUnder;
++    int64_t fCursorUnderX, fCursorUnderY;
++    uint64_t fCursorUnderWidth, fCursorUnderHeight;   // the copied area the saved pixels were clipped to; 0: nothing saved
++    uint64_t fShownWidth, fShownHeight, fShownCopyWidth, fShownCopyHeight;   // the desktop surface last copied, and the part copied
++    bool fCursorRedraw;
+     uint64_t fSubmitted, fStalled;          // swaps verified, VBL ticks with a queued swap clean_queue_gated did not hand over
+     SwapInfo fSwapInfo[kSwapInfoRing];   // held while kSwapInfoHeld is set, sent in order afterwards
+     // The surface on screen, copied again on the ticks without a swap, as a display controller scans out the buffer it shows. Core
+@@ -424,6 +442,9 @@
+         DroidVMVirtioGpu::unref(fCursorResource);
+     }
+     OSSafeReleaseNULL(fCursorPixels);
++    if (fCursorUnder)
++        IOFree(fCursorUnder, fCursorWidth * fCursorHeight * 4);
++    fCursorUnder = nullptr;
+     if (fCursorSurface)
+         reinterpret_cast<OSObject *>(fCursorSurface)->release();
+     fCursorSurface = nullptr;
+@@ -517,7 +538,7 @@
+             fDropped++;
+         }
+     }
+-    if (fFrames == frames && fShown && fRefreshLeft) {
++    if (fFrames == frames && fShown && fRefreshLeft && fGpu.ready()) {   // a CPU-composited surface is whole when swapped (fCopyAsked)
+         unsigned elapsed = kRefreshTicks - --fRefreshLeft;
+         if (!(elapsed & (elapsed - 1)) || !fRefreshLeft)
+             requestCopy(fShown, true);
+@@ -538,6 +559,9 @@
+               fCopyMaxNs / 1000, fWaitReleased);
+         if (fCopiesSkipped)
+             IOLog("DroidVMDisplay: %llu copies skipped for newer ones\n", fCopiesSkipped);
++        if (fCopyWaits)
++            IOLog("DroidVMDisplay: %llu swaps waited for the copy of the previous surface, mean %llu us\n", fCopyWaits,
++                  fCopyWaitNs / fCopyWaits / 1000);
+         if (fFlushes)
+             IOLog("DroidVMDisplay: %llu virtio-gpu flushes mean %llu us max %llu us, %llu commands; %llu frame gaps of 50-500 ms, longest %llu ms\n",
+                   fFlushes, fFlushNs / fFlushes / 1000, fFlushMaxNs / 1000, fGpu.commands(), fHitches, fFrameGapMaxNs / 1000000);
+@@ -575,7 +599,8 @@
+ IOReturn DroidVMDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsigned int swapID, unsigned int options, unsigned int timeout)
+ {
+     IOReturn result = IOMobileFramebufferLegacy::swap_wait(client, swapID, options, timeout);
+-    if (result == kIOReturnBusy && (options & 0x7fffffffu) == 0 && swapID == at<uint32_t>(this, 7164)) {
++    if (result == kIOReturnBusy && (options & 0x7fffffffu) == 0 && swapID == at<uint32_t>(this, 7164) &&
++        __atomic_load_n(&fCopyDone, __ATOMIC_ACQUIRE) >= __atomic_load_n(&fCopyAsked, __ATOMIC_ACQUIRE)) {   // copied: free
+         fWaitReleased++;
+         return kIOReturnSuccess;
+     }
+@@ -630,9 +655,13 @@
+ 
+ IOReturn DroidVMDisplay::moveCursor(bool image)
+ {
+-    if (fSoftCursor) {   // the next copy draws it: copy the desktop again, which also clears the old position
+-        if (fShown && fCopyLock)
+-            requestCopy(fShown, true);
++    if (fSoftCursor) {   // the copy thread puts back what was under the glyph and draws it at the new position
++        if (fCopyLock) {
++            IOLockLock(fCopyLock);
++            fCursorRedraw = true;
++            IOLockWakeup(fCopyLock, &fCopyNext, true);
++            IOLockUnlock(fCopyLock);
++        }
+         return kIOReturnSuccess;
+     }
+     if (!fCursorResource)
+@@ -686,6 +715,11 @@
+         // Without the virtio-gpu (its transport never started, so not even its lock exists) there is no cursor plane to upload to.
+         if (!fGpu.ready()) {
+             IOLog("DroidVMDisplay: no virtio-gpu cursor plane: drawing the cursor in software\n");
++            fCursorUnder = static_cast<uint32_t *>(IOMalloc(cursorSize * cursorSize * 4));
++            if (!fCursorUnder) {
++                OSSafeReleaseNULL(fCursorPixels);
++                return;
++            }
+             fSoftCursor = true;
+             fCursorWidth = cursorSize;
+             fCursorHeight = cursorSize;
+@@ -806,6 +840,8 @@
+             if (gap > fFrameGapMaxNs)
+                 fFrameGapMaxNs = gap;
+         }
++        if (!fGpu.ready())
++            waitForCopy();
+         requestCopy(surface, false, work);
+         if (surface != fShown) {
+             reinterpret_cast<OSObject *>(surface)->retain();
+@@ -848,6 +884,7 @@
+     fCopyNext = surface;
+     fCopyRefresh = refresh;
+     fCopyWork = work;
++    fCopyNextSerial = refresh ? 0 : __atomic_add_fetch(&fCopyAsked, 1, __ATOMIC_RELEASE);   // a swap's: busy until copied
+     if (!skipped)
+         fCopyRequestTime = mach_absolute_time();
+     IOLockWakeup(fCopyLock, &fCopyNext, true);
+@@ -858,6 +895,26 @@
+     }
+ }
+ 
++// The previous swap's surface is released when this one completes: a copy still reading it (the copy thread late, or a copy of
++// it that began just before) finishes first, as a display controller finishes scanning out a buffer.
++void DroidVMDisplay::waitForCopy()
++{
++    IOLockLock(fCopyLock);
++    if (fCopying) {
++        const uint64_t begin = mach_absolute_time();
++        uint64_t ns = 0;
++        while (fCopying && ns < 100000000) {   // a copy takes about 10 ms; never hold the swap longer than 100
++            IOLockUnlock(fCopyLock);
++            IOSleep(1);
++            IOLockLock(fCopyLock);
++            absolutetime_to_nanoseconds(mach_absolute_time() - begin, &ns);
++        }
++        fCopyWaits++;
++        fCopyWaitNs += ns;
++    }
++    IOLockUnlock(fCopyLock);
++}
++
+ void DroidVMDisplay::copyThreadMain(void *owner, wait_result_t)
+ {
+     static_cast<DroidVMDisplay *>(owner)->copyLoop();
+@@ -869,13 +926,25 @@
+     IOLockLock(fCopyLock);
+     while (!fCopyStop) {
+         IOSurface *surface = fCopyNext;
++        if (!surface && fCursorRedraw) {   // the cursor alone moved: the desktop under it is in fCursorUnder
++            fCursorRedraw = false;
++            IOLockUnlock(fCopyLock);
++            eraseSoftCursor();
++            if (fCursorVisible)
++                drawSoftCursor();
++            IOLockLock(fCopyLock);
++            continue;
++        }
+         if (!surface) {
+             IOLockSleep(fCopyLock, &fCopyNext, THREAD_UNINT);
+             continue;
+         }
+         bool refresh = fCopyRefresh;
+         const uint64_t work = fCopyWork;
++        const uint64_t serial = fCopyNextSerial;
+         fCopyNext = nullptr;
++        fCopying = surface;
++        fCursorRedraw = false;   // the copy draws the cursor where it is now
+         uint64_t waited = 0;
+         absolutetime_to_nanoseconds(mach_absolute_time() - fCopyRequestTime, &waited);
+         IOLockUnlock(fCopyLock);
+@@ -898,6 +967,11 @@
+         }
+         if (!scanOut(surface))
+             copySurface(surface, refresh);
++        IOLockLock(fCopyLock);
++        fCopying = nullptr;
++        if (serial)
++            __atomic_store_n(&fCopyDone, serial, __ATOMIC_RELEASE);
++        IOLockUnlock(fCopyLock);
+         reinterpret_cast<OSObject *>(surface)->release();
+         IOLockLock(fCopyLock);
+     }
+@@ -1089,13 +1163,20 @@
+ 
+ // The cursor glyph (fCursorPixels: 64x64 premultiplied BGRA, cropped as for the virtio-gpu cursor plane) over the desktop just
+ // copied to the scanout, at moveCursor's position.
+-void DroidVMDisplay::drawSoftCursor(IOSurface *surface, uint64_t width, uint64_t height)
++// Only on the copy thread (copySurface, the cursor redraw of copyLoop), which alone writes the scanout. The pixels it covers go to
++// fCursorUnder first.
++void DroidVMDisplay::drawSoftCursor()
+ {
+-    if (!fCursorPixels || !fVideo.v_width || !fVideo.v_height)
++    const uint64_t width = fShownCopyWidth, height = fShownCopyHeight;
++    if (!fCursorPixels || !fCursorUnder || !fScanout || !fVideo.v_width || !fVideo.v_height || !width || !height)
+         return;
+     int64_t x = static_cast<int64_t>(fCursorX) + fCursorOffsetX, y = static_cast<int64_t>(fCursorY) + fCursorOffsetY;
+-    x = x * static_cast<int64_t>(ioSurfaceWidth(surface)) / static_cast<int64_t>(fVideo.v_width) + fCursorCropX;
+-    y = y * static_cast<int64_t>(ioSurfaceHeight(surface)) / static_cast<int64_t>(fVideo.v_height) + fCursorCropY;
++    x = x * static_cast<int64_t>(fShownWidth) / static_cast<int64_t>(fVideo.v_width) + fCursorCropX;
++    y = y * static_cast<int64_t>(fShownHeight) / static_cast<int64_t>(fVideo.v_height) + fCursorCropY;
++    fCursorUnderX = x;
++    fCursorUnderY = y;
++    fCursorUnderWidth = width;
++    fCursorUnderHeight = height;
+     const uint32_t *glyph = static_cast<const uint32_t *>(fCursorPixels->getBytesNoCopy());
+     for (int64_t row = 0; row < fCursorHeight; row++) {
+         const int64_t ty = y + row;
+@@ -1106,6 +1187,7 @@
+             const int64_t tx = x + column;
+             if (tx < 0 || tx >= static_cast<int64_t>(width))
+                 continue;
++            fCursorUnder[row * fCursorWidth + column] = line[tx];
+             const uint32_t source = glyph[row * fCursorWidth + column], alpha = source >> 24;
+             if (!alpha)
+                 continue;
+@@ -1120,6 +1202,26 @@
+     }
+ }
+ 
++// What drawSoftCursor covered, back on the scanout (the copy thread).
++void DroidVMDisplay::eraseSoftCursor()
++{
++    const uint64_t width = fCursorUnderWidth, height = fCursorUnderHeight;
++    if (!fCursorUnder || !fScanout || !width || !height)
++        return;
++    fCursorUnderWidth = fCursorUnderHeight = 0;
++    for (int64_t row = 0; row < fCursorHeight; row++) {
++        const int64_t ty = fCursorUnderY + row;
++        if (ty < 0 || ty >= static_cast<int64_t>(height))
++            continue;
++        uint32_t *line = reinterpret_cast<uint32_t *>(fScanout + ty * fVideo.v_rowBytes);
++        for (int64_t column = 0; column < fCursorWidth; column++) {
++            const int64_t tx = fCursorUnderX + column;
++            if (tx >= 0 && tx < static_cast<int64_t>(width))
++                line[tx] = fCursorUnder[row * fCursorWidth + column];
++        }
++    }
++}
++
+ void DroidVMDisplay::copySurface(IOSurface *surface, bool refresh)
+ {
+     uint64_t width = ioSurfaceWidth(surface), height = ioSurfaceHeight(surface), rowBytes = ioSurfaceBytesPerRow(surface);
+@@ -1186,6 +1288,7 @@
+         return;
+     }
+     uint64_t lit = 0, raw = 0, center = 0;
++    fCursorUnderWidth = fCursorUnderHeight = 0;   // the copy covers the cursor drawn before, and what it saved goes stale
+     bool sample = !refresh;   // bring-up: the first frames and every 50th are logged, the last one goes into the periodic report
+     for (uint64_t y = 0; y < copyHeight; y++) {
+         uint8_t *line = fScanout + y * fVideo.v_rowBytes;
+@@ -1234,8 +1337,12 @@
+         lap(fWriteNs);
+     }
+     memory->complete();
++    fShownWidth = width;
++    fShownHeight = height;
++    fShownCopyWidth = copyWidth;
++    fShownCopyHeight = copyHeight;
+     if (fSoftCursor && fCursorVisible)
+-        drawSoftCursor(surface, copyWidth, copyHeight);
++        drawSoftCursor();
+     uint64_t ns;
+     absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+     fCopies++;

@@ -1,0 +1,261 @@
+SPDX-License-Identifier: MIT
+Bridge: buffers in host-cached memory, with range flushes and invalidates (applies to AdrenoMetal bfb49d4 after
+bridge/patches 0001-0014, 0096 and licensed-bridge-0001-0004; needs licensed-m2v-0003's MemoryClass::SharedCached). For a C caller
+that reads back much of what the GPU writes into Shared buffers (the remote GPU app's write-back on Mali-G925, where Shared memory
+is coherent and uncached and the CPU read it at about 100 MiB/s):
+- NativeMetalObjects.h/.rs: nmb_buffer_new_cached is nmb_buffer_new with a Shared or Managed buffer's bytes in the runtime's
+  SharedCached memory (the first host-cached and coherent type, else host-cached, else the Shared type); nmb_buffer_host_cached
+  says what the buffer got (0 uncached or no CPU pointer, 1 cached and coherent, 2 cached and not coherent); nmb_buffer_flush and
+  nmb_buffer_invalidate keep a 2 in step (after the caller's writes; after the GPU's, before its reads), widened to whole
+  nonCoherentAtomSize units inside the buffer's 256-byte-aligned place, and do nothing for 0 and 1; nmb_device_memory_report
+  copies out the runtime's line of memory types and the type each class takes.
+- NativeMetalResources.rs: Buffer::allocate_cached and allocate_cached_from_host (the class is SharedCached for Shared and Managed
+  storage); the initial bytes, copied by the CPU, are flushed (a no-op elsewhere); flush_range, invalidate_range, host_cached.
+- NativeMetalPurge.rs: a buffer's recipe keeps whether it is cached, so one discarded and placed again keeps its memory.
+A Private buffer, and every other caller, is as before. Checked with cargo check --locked for aarch64-linux-android and
+aarch64-apple-darwin, and through the remote GPU's host test against a CPU stand-in that emulates memory that is not coherent.
+
+diff --git a/bridge/NativeMetalObjects.h b/bridge/NativeMetalObjects.h
+index 7e574d3..bd21855 100644
+--- a/bridge/NativeMetalObjects.h
++++ b/bridge/NativeMetalObjects.h
+@@ -166,6 +166,21 @@ void nmb_binary_archive_release(NmbBinaryArchive *);
+ bool nmb_binary_archive_serialize(NmbBinaryArchive *, const char *path);
+ 
+ NmbBuffer *nmb_buffer_new(NmbDevice *, uint64_t length, uint64_t options, const void *bytes /* NULL: zeroed */);
++/* licensed-bridge-0005. nmb_buffer_new with a Shared or Managed buffer's bytes in host-cached memory, for a caller that reads back much
++ * of what the GPU writes: the device's first memory type that is host-visible, host-cached and host-coherent, else host-visible and
++ * host-cached, else the Shared type (then it is nmb_buffer_new). nmb_buffer_host_cached says which: 0 uncached (or no CPU pointer), 1
++ * cached and coherent, 2 cached and not coherent. For 2 the caller keeps the bytes in step: nmb_buffer_flush after its writes, before
++ * a command buffer that reads them is committed; nmb_buffer_invalidate after the command buffer that wrote them completes, before its
++ * reads. Both widen the range to whole nonCoherentAtomSize units inside the buffer's 256-byte-aligned place; an invalidate drops what
++ * the host wrote there and did not flush, so every write is flushed at once. Both do nothing for 0 and 1. The initial bytes (zeros, or
++ * `bytes`) are flushed by the call. A Private buffer is as nmb_buffer_new makes it. */
++NmbBuffer *nmb_buffer_new_cached(NmbDevice *, uint64_t length, uint64_t options, const void *bytes /* NULL: zeroed */);
++uint32_t nmb_buffer_host_cached(const NmbBuffer *);
++bool nmb_buffer_flush(const NmbBuffer *, uint64_t offset, uint64_t length);
++bool nmb_buffer_invalidate(const NmbBuffer *, uint64_t offset, uint64_t length);
++/* licensed-bridge-0005. One line: every memory type with its flags and heap, then the type Private, Shared, SharedCached
++ * (nmb_buffer_new_cached) and the parameter ring take, and nonCoherentAtomSize. */
++size_t nmb_device_memory_report(const NmbDevice *, char *out, size_t size);
+ /* Wraps page-aligned memory the caller keeps mapped until the buffer is released (an IOSurface's base, host pages). */
+ NmbBuffer *nmb_buffer_new_no_copy(NmbDevice *, void *pointer, uint64_t length, uint64_t options);
+ /* The same with Metal's deallocator: release(context, pointer, length) runs once, on any thread, when the pages' import is freed (the last
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+index c1090f9..2268308 100644
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -862,10 +862,60 @@ pub unsafe extern "C" fn nmb_buffer_new(device: *mut NmbDevice, length: u64, opt
+             // SAFETY: the C caller provides the address. The VM API validates it while copying.
+             unsafe { Buffer::allocate_from_host(&device.0, length, options, bytes.cast()) }
+         };
+-        Ok(boxed(NmbBuffer::of(Resource::kept(&device.3, buffer.map_err(e("buffer"))?, (length, options)))?))
++        Ok(boxed(NmbBuffer::of(Resource::kept(&device.3, buffer.map_err(e("buffer"))?, (length, options, false)))?))
+     })
+ }
+ 
++/// `nmb_buffer_new` with a Shared or Managed buffer's bytes in host-cached memory (licensed-bridge-0005): see the header.
++///
++/// # Safety
++/// `bytes` is null or holds `length` bytes.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nmb_buffer_new_cached(device: *mut NmbDevice, length: u64, options_word: u64, bytes: *const c_void)
++                                               -> *mut NmbBuffer {
++    guard(std::ptr::null_mut(), || {
++        let device = get(device)?;
++        let options = options(options_word)?;
++        let buffer = if bytes.is_null() {
++            Buffer::allocate_cached(&device.0, length, options, None)
++        } else {
++            // SAFETY: as in `nmb_buffer_new`.
++            unsafe { Buffer::allocate_cached_from_host(&device.0, length, options, bytes.cast()) }
++        };
++        Ok(boxed(NmbBuffer::of(Resource::kept(&device.3, buffer.map_err(e("buffer"))?, (length, options, true)))?))
++    })
++}
++
++/// 0 uncached host memory or none, 1 cached and coherent, 2 cached and not coherent (licensed-bridge-0005).
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_buffer_host_cached(buffer: *const NmbBuffer) -> u32 {
++    guard(0, || Ok(get(buffer)?.0.live()?.host_cached()))
++}
++
++/// The host's writes to `offset..offset + length` reach the GPU (licensed-bridge-0005).
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_buffer_flush(buffer: *const NmbBuffer, offset: u64, length: u64) -> bool {
++    guard(false, || {
++        get(buffer)?.0.live()?.flush_range(offset, length)?;
++        Ok(true)
++    })
++}
++
++/// The GPU's writes to `offset..offset + length` reach the host (licensed-bridge-0005).
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_buffer_invalidate(buffer: *const NmbBuffer, offset: u64, length: u64) -> bool {
++    guard(false, || {
++        get(buffer)?.0.live()?.invalidate_range(offset, length)?;
++        Ok(true)
++    })
++}
++
++/// The device's memory types and the type each class takes, one line, into the caller's buffer (licensed-bridge-0005).
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_device_memory_report(device: *const NmbDevice, out: *mut c_char, size: usize) -> usize {
++    guard(0, || Ok(copy_out(get(device)?.0.memory_report(), out, size)))
++}
++
+ /// # Safety
+ /// `pointer` is page aligned, holds `length` bytes and stays mapped until the buffer is released.
+ #[unsafe(no_mangle)]
+diff --git a/bridge/NativeMetalPurge.rs b/bridge/NativeMetalPurge.rs
+index 227a26f..f1f19cf 100644
+--- a/bridge/NativeMetalPurge.rs
++++ b/bridge/NativeMetalPurge.rs
+@@ -197,10 +197,15 @@ impl Kind for Texture {
+ }
+ 
+ impl Kind for Buffer {
+-    /// The length and the options. A buffer made with bytes is made again without them: its contents were discarded.
+-    type Recipe = (u64, ResourceOptions);
+-    fn make(device: &Device, recipe: &(u64, ResourceOptions)) -> Result<Buffer, String> {
+-        Buffer::allocate(device, recipe.0, recipe.1, None).map_err(|error| format!("buffer: {error:?}"))
++    /// The length, the options, and whether its bytes are in SharedCached memory (licensed-bridge-0005). A buffer made with bytes is
++    /// made again without them: its contents were discarded.
++    type Recipe = (u64, ResourceOptions, bool);
++    fn make(device: &Device, recipe: &(u64, ResourceOptions, bool)) -> Result<Buffer, String> {
++        match recipe.2 {
++            true => Buffer::allocate_cached(device, recipe.0, recipe.1, None),
++            false => Buffer::allocate(device, recipe.0, recipe.1, None),
++        }
++        .map_err(|error| format!("buffer: {error:?}"))
+     }
+     fn state(&self, state: PurgeableState) -> Result<PurgeableState, String> {
+         self.set_purgeable_state(state).map_err(|error| format!("purgeable state: {error:?}"))
+diff --git a/bridge/NativeMetalResources.rs b/bridge/NativeMetalResources.rs
+index 946a277..241def6 100644
+--- a/bridge/NativeMetalResources.rs
++++ b/bridge/NativeMetalResources.rs
+@@ -121,6 +121,29 @@ impl Buffer {
+         length: u64,
+         options: ResourceOptions,
+         bytes: Option<&[u8]>,
++    ) -> Result<Self, String> {
++        Self::allocate_in(device, length, options, bytes, false)
++    }
++
++    /// `allocate` with a Shared or Managed buffer's bytes in the runtime's SharedCached memory (licensed-bridge-0005): memory the host
++    /// reads at cache speed, which on a device whose cached memory is not coherent the caller keeps in step with `flush_range` after
++    /// its writes and `invalidate_range` before its reads of what the GPU wrote. Its initial bytes (zeros, or `bytes`) are flushed here.
++    /// A Private buffer is as `allocate` makes it.
++    pub fn allocate_cached(
++        device: &rt::Device,
++        length: u64,
++        options: ResourceOptions,
++        bytes: Option<&[u8]>,
++    ) -> Result<Self, String> {
++        Self::allocate_in(device, length, options, bytes, true)
++    }
++
++    fn allocate_in(
++        device: &rt::Device,
++        length: u64,
++        options: ResourceOptions,
++        bytes: Option<&[u8]>,
++        cached: bool,
+     ) -> Result<Self, String> {
+         if length == 0 {
+             return Err("a Metal buffer must have nonzero length".into());
+@@ -130,6 +153,7 @@ impl Buffer {
+         }
+         let managed = options.storage_mode() == StorageMode::Managed;
+         let class = match options.storage_mode() {
++            StorageMode::Shared | StorageMode::Managed if cached => rt::MemoryClass::SharedCached,
+             StorageMode::Shared | StorageMode::Managed => rt::MemoryClass::Shared,
+             StorageMode::Private => rt::MemoryClass::Private,
+             StorageMode::Memoryless => return Err("Metal buffers cannot be memoryless".into()),
+@@ -180,6 +204,7 @@ impl Buffer {
+             unsafe {
+                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer.as_ptr(), bytes.len());
+             }
++            buffer.flush_range(0, length)?;
+             if managed {
+                 buffer
+                     .did_modify_range(0, length)
+@@ -195,6 +220,28 @@ impl Buffer {
+         length: u64,
+         options: ResourceOptions,
+         source: *const u8,
++    ) -> Result<Self, String> {
++        // SAFETY: the caller's contract.
++        unsafe { Self::allocate_from_host_in(device, length, options, source, false) }
++    }
++
++    /// `allocate_from_host` into SharedCached memory, as `allocate_cached` (licensed-bridge-0005).
++    pub unsafe fn allocate_cached_from_host(
++        device: &rt::Device,
++        length: u64,
++        options: ResourceOptions,
++        source: *const u8,
++    ) -> Result<Self, String> {
++        // SAFETY: the caller's contract.
++        unsafe { Self::allocate_from_host_in(device, length, options, source, true) }
++    }
++
++    unsafe fn allocate_from_host_in(
++        device: &rt::Device,
++        length: u64,
++        options: ResourceOptions,
++        source: *const u8,
++        cached: bool,
+     ) -> Result<Self, String> {
+         if options.storage_mode() == StorageMode::Private {
+             let staging = Self::allocate(device, length, ResourceOptions::shared(), None)?;
+@@ -211,7 +258,7 @@ impl Buffer {
+             buffer.upload(&staging)?;
+             return Ok(buffer);
+         }
+-        let buffer = Self::allocate(device, length, options, None)?;
++        let buffer = Self::allocate_in(device, length, options, None, cached)?;
+         unsafe {
+             crate::host_mapping::copy_readable(
+                 source,
+@@ -219,6 +266,7 @@ impl Buffer {
+                 length,
+             )
+         }?;
++        buffer.flush_range(0, length)?;
+         if options.storage_mode() == StorageMode::Managed {
+             buffer
+                 .did_modify_range(0, length)
+@@ -355,6 +403,31 @@ impl Buffer {
+         })
+     }
+ 
++    /// Makes the host's writes to `offset..offset + length` visible to the GPU where the buffer is in SharedCached memory that is
++    /// not host-coherent; elsewhere nothing (licensed-bridge-0005).
++    pub fn flush_range(&self, offset: u64, length: u64) -> Result<(), String> {
++        self.raw.flush_range(offset, length).map_err(|e| format!("buffer flush: {e:?}"))
++    }
++
++    /// Makes the GPU's writes to `offset..offset + length` visible to the host where the buffer is in SharedCached memory that is
++    /// not host-coherent; elsewhere nothing. What the host wrote there and did not flush is lost (licensed-bridge-0005).
++    pub fn invalidate_range(&self, offset: u64, length: u64) -> Result<(), String> {
++        self.raw.invalidate_range(offset, length).map_err(|e| format!("buffer invalidate: {e:?}"))
++    }
++
++    /// The buffer's host memory (licensed-bridge-0005): 0 uncached (or no CPU pointer), 1 cached and coherent, 2 cached and not
++    /// coherent, kept in step with `flush_range` and `invalidate_range`.
++    pub fn host_cached(&self) -> u32 {
++        if self.contents().is_none() || self.imported_pointer.is_some() {
++            return 0;
++        }
++        match self.raw.memory_class() {
++            rt::MemoryClass::SharedCached if self.device.shared_cached_coherent() => 1,
++            rt::MemoryClass::SharedCached => 2,
++            _ => 0,
++        }
++    }
++
+     pub fn contents(&self) -> Option<NonNull<u8>> {
+         if self.options.storage_mode() == StorageMode::Private {
+             return None;

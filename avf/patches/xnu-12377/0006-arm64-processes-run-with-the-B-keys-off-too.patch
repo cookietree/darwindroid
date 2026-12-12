@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: avf <avf@localhost>
+Date: Mon, 7 Dec 2026 13:00:00 +0900
+Subject: [PATCH] arm64: arm64 (not arm64e) processes run with the B keys off
+ too (SCTLR_EL1.EnIB/EnDB), as on Apple's CPUs
+
+macOS-DroidVM's k27 patch 42 turns the A keys off at EL0 for a keys-off thread (an arm64 process, IMGPF_NOJOP) and leaves the B
+keys on. Apple's CPUs turn all four off: on an M4, an arm64 process's PACIA1716 and PACIB1716 both leave the pointer as it was,
+while an arm64e process's sign it and its AUTIB1716 of an unsigned pointer traps (avf/tools/exctest/pac-probe.c). The arm64e
+libraries an arm64 process runs (its shared cache is slid unsigned for it) rely on that wherever they authenticate a pointer the
+process itself made. On the tablet, whose cores have FEAT_FPAC, iTerm2 (arm64) died with EXC_BAD_ACCESS / EXC_ARM_PAC_FAIL while an
+Objective-C exception unwound through its frames (__objc_personality_v0 and the LSDA in the registers, under
+iTermRunModalForWindowAbortingIfParentCloses). Before this change, in the guest: an arm64 process's PACIA1716 left the pointer as it
+was and its PACIB1716 signed it; exc-test-arm64 (avf/tools/exctest) died with SIGBUS at its first C++ throw, while exc-test-arm64e
+passed every case and a 20 s stress of 8 threads (2.2 million signed-return rounds, 34 thousand C++ and 8 thousand Objective-C
+throws), so the keys themselves are kept right across CPUs; only the arm64 processes' B keys differ from Apple's CPUs.
+
+NOJOP_SCTLR_KEYS now holds all four enables, so the existing code clears EnIB/EnDB with EnIA/EnDA on the way out to such a thread
+and sets them again first thing on the way in. Nothing between the clear and the eret is a pointer authentication instruction, and
+the way in tests EnIA as before.
+---
+ osfmk/arm64/locore.s | 11 +++++++----
+ 1 file changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -44,11 +44,14 @@
+  * so a process whose user JOP keys are off (an arm64 one, not arm64e: IMGPF_NOJOP) cannot have them off by its key. Its shared
+  * cache's authenticated pointers are slid unsigned (vm_shared_region_auth_remap, key 0) and its own pointers are never signed:
+  * what Apple's CPUs make work by turning the A keys off at EL0, done here with SCTLR_EL1.EnIA/EnDA, cleared on the way out to such
+- * a thread and set again first thing on the way in (before LOAD_USER_PCB's AUTDA). The B keys (return addresses) stay on.
++ * a thread and set again first thing on the way in (before LOAD_USER_PCB's AUTDA). The B keys go off with them (EnIB/EnDB):
++ * Apple's CPUs run such a process with all four keys off (PACIB1716 leaves a pointer as it was in an arm64 process on an M4), and
++ * the arm64e libraries it runs count on that wherever they authenticate a pointer the process made, such as a return address
++ * from one of its own frames. CPUs with FEAT_FPAC trap a failed AUT* at once (EXC_ARM_PAC_FAIL) rather than poisoning it.
+  */
+ #if defined(BCM2837) && defined(HAS_APPLE_PAC) && !HAS_PARAVIRTUALIZED_PAC
+ #define NOJOP_SCTLR 1
+-#define NOJOP_SCTLR_KEYS (SCTLR_PACIA_ENABLED | SCTLR_PACDA_ENABLED)
++#define NOJOP_SCTLR_KEYS (SCTLR_PACIA_ENABLED | SCTLR_PACDA_ENABLED | SCTLR_PACIB_ENABLED | SCTLR_PACDB_ENABLED)
+ #endif
+ #include "dwarf_unwind.h"
+ 
+@@ -2090,8 +2093,8 @@
+ 	strb	wzr, [x1, CPU_SYNC_ON_CSWITCH]
+ 
+ #if NOJOP_SCTLR
+-	// To a keys-off thread at EL0: its A keys off (see NOJOP_SCTLR). No A-key instruction runs from here to the eret, which
+-	// synchronizes the change.
++	// To a keys-off thread at EL0: its keys off (see NOJOP_SCTLR). No pointer authentication instruction runs from here to the
++	// eret, which synchronizes the change.
+ 	mrs		x2, SPSR_EL1
+ 	tst		x2, #(PSR64_MODE_EL_MASK)
+ 	b.ne	1f
+-- 
+2.43.0
+

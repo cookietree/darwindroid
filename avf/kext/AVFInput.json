@@ -1,0 +1,43 @@
+{
+  "name": "AVFInput",
+  "bundle": "dev.darwindroid.driver.AVFInput",
+  "version": "1.0.0",
+  "objects": "out/x12377/native-kexts/AVFInput/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.iokit.IOHIDFamily": "2.0.0",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0"
+  },
+  "personalities": {
+    "AVFInput": {
+      "CFBundleIdentifier": "dev.darwindroid.driver.AVFInput",
+      "IOClass": "AVFInput",
+      "IOProviderClass": "IOPlatformDevice",
+      "IONameMatch": "pci-host-cam-generic",
+      "IOProbeScore": 1000,
+      "IOMatchCategory": "AVFInput"
+    },
+    "AVFInputHIDEventDriver": {
+      "CFBundleIdentifier": "com.apple.iokit.IOHIDFamily",
+      "IOClass": "IOHIDEventDriver",
+      "IOProviderClass": "IOHIDInterface",
+      "VendorID": 6900,
+      "ProductID": 4178,
+      "IOProbeScore": 3000
+    }
+  },
+  "vtable": {
+    "class": "AVFInputHID",
+    "base": "IOHIDDevice",
+    "base_kext": "com.apple.iokit.IOHIDFamily",
+    "slots": 334,
+    "ignore_slots": [
+      16
+    ]
+  }
+}

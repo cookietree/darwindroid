@@ -1,0 +1,60 @@
+From 6ecedd7c763b1b87012caf0cf415f8fb2af408d9 Mon Sep 17 00:00:00 2001
+From: avf <avf@localhost>
+Date: Sun, 6 Dec 2026 01:08:10 +0900
+Subject: [PATCH] console: store cons_ops_index only when it changes (Android
+ AVF)
+
+cons_ops_index is SECURITY_READ_ONLY_LATE on arm64. With serial=3 the console is the serial port from arm_init on, and
+DroidVMDisplay's PE_initialize_console(kPEDisableScreen) on WindowServer's first frame switched to the serial console again: the
+store into the read-only page panicked ("Unexpected fault in kernel static region", far = _cons_ops_index). The console switches
+now store only a different value.
+---
+ osfmk/console/serial_general.c | 14 +++++++++++---
+ 1 file changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/osfmk/console/serial_general.c b/osfmk/console/serial_general.c
+index b1ca47a..f87544d 100644
+--- a/osfmk/console/serial_general.c
++++ b/osfmk/console/serial_general.c
+@@ -102,11 +102,19 @@ console_is_serial(void)
+ 	return cons_ops_index == SERIAL_CONS_OPS;
+ }
+ 
++/*
++ * cons_ops_index is read-only after lockdown on arm64 (SECURITY_READ_ONLY_LATE). Android AVF boots with serial=3, so the console is
++ * the serial port from arm_init on; a display driver that later takes the boot framebuffer (DroidVMDisplay's kPEDisableScreen on
++ * WindowServer's first frame) switches to the serial console it already has, and the store panicked ("Unexpected fault in kernel
++ * static region"). The switches below store only a change.
++ */
+ int
+ switch_to_video_console(void)
+ {
+ 	int old_cons_ops = cons_ops_index;
+-	cons_ops_index = VC_CONS_OPS;
++	if (cons_ops_index != VC_CONS_OPS) {
++		cons_ops_index = VC_CONS_OPS;
++	}
+ 	return old_cons_ops;
+ }
+ 
+@@ -116,7 +124,7 @@ switch_to_serial_console(void)
+ 	extern bool serial_console_enabled;
+ 	int old_cons_ops = cons_ops_index;
+ 
+-	if (serial_console_enabled) {
++	if (serial_console_enabled && cons_ops_index != SERIAL_CONS_OPS) {
+ 		cons_ops_index = SERIAL_CONS_OPS;
+ 	}
+ 
+@@ -135,7 +143,7 @@ switch_to_old_console(int old_console)
+ 	if ((ops >= nconsops) && !squawked) {
+ 		squawked = TRUE;
+ 		printf("switch_to_old_console: unknown ops %d\n", ops);
+-	} else {
++	} else if (cons_ops_index != ops) {
+ 		cons_ops_index = ops;
+ 	}
+ }
+-- 
+2.43.0
+
